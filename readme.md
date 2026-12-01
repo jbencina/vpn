@@ -11,7 +11,7 @@ has three parts:
 
 There are three ways to run it:
 - **On Azure**: one command builds everything. See [Azure quick start](#azure-quick-start).
-- **On your own Ubuntu 24.04 host**: one script installs everything. See
+- **On your own Ubuntu 26.04 host**: one script installs everything. See
   [Your own host](#your-own-host).
 - **DNS only, without the VPN** (for example as a home network's DNS server): follow the
   manual steps in [Requirements](#requirements) through [Setup](#setup).
@@ -136,7 +136,7 @@ The VPN carries IPv4 only. IPv6 is blocked so it cannot leak around the VPN.
 rest) with a fake from `tests/shims`, so it never contacts Azure or a server.
 
 ## Your own host
-On an Ubuntu 24.04 host with a public address, run this from a clone of this repo, as a
+On an Ubuntu 26.04 host with a public address, run this from a clone of this repo, as a
 normal user who can sudo:
 ```bash
 ./setup-host --endpoint <public-ip-or-hostname>

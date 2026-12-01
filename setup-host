@@ -1,5 +1,5 @@
 #!/bin/bash
-# Turn a fresh Ubuntu 24.04 host into the VPN server: Docker, the Pi-hole +
+# Turn a fresh Ubuntu 26.04 host into the VPN server: Docker, the Pi-hole +
 # dnscrypt-proxy stack from this repo, and a WireGuard server with one client.
 # Run from a clone of this repo, as a normal user who can sudo:
 #
@@ -60,7 +60,7 @@ write_root_file() { sudo sh -c 'umask 077; cat > "$1"' sh "$1"; }
 install_packages() {
   step "Installing packages"
   apt_update
-  apt_get install -y -q ca-certificates curl git iptables wireguard-tools qrencode dnsutils
+  apt_get install -y -q ca-certificates curl git iptables wireguard-tools qrencode bind9-dnsutils
 }
 
 # The VM has 1 GiB of RAM and dnscrypt-proxy is compiled from source.

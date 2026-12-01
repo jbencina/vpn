@@ -14,7 +14,7 @@
 #   ADMIN_USER  admin user on the VM         (azureuser)
 #   VPN_REF     branch of this repo to deploy (the branch checked out here)
 #   REPO_URL    repo the VM clones           (https://github.com/jbencina/vpn.git)
-#   IMAGE       VM image                     (Ubuntu 24.04 LTS)
+#   IMAGE       VM image                     (Ubuntu 26.04 LTS)
 set -euo pipefail
 
 VM_SIZE="${VM_SIZE:-Standard_B2ats_v2}"
@@ -23,7 +23,7 @@ SSH_SOURCE="${SSH_SOURCE:-}"
 ADMIN_USER="${ADMIN_USER:-azureuser}"
 VPN_REF="${VPN_REF:-}"
 REPO_URL="${REPO_URL:-https://github.com/jbencina/vpn.git}"
-IMAGE="${IMAGE:-Canonical:ubuntu-24_04-lts:server:latest}"
+IMAGE="${IMAGE:-Canonical:ubuntu-26_04-lts:server:latest}"
 SSH_WAIT_TRIES="${SSH_WAIT_TRIES:-60}"
 SSH_WAIT_SLEEP="${SSH_WAIT_SLEEP:-5}"
 
