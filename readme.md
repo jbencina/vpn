@@ -119,10 +119,11 @@ Good to know:
 - Running `azure-up` again is safe. It updates the server to what you have pushed, allows
   SSH from your current address, and reboots the VM. Keys and clients are kept. If you
   chose a client name, pass it again.
-- The server updates itself. Security updates install daily, and it reboots at 09:30 UTC
-  when one needs it, which drops the VPN for a minute. PiHole and dnscrypt-proxy update
-  on Sundays at about 10:30 UTC. `REBOOT_TIME` and `UPDATE_CALENDAR` at the top of
-  `setup-host` change the times.
+- The server updates itself. `azure-up` installs every pending update. After that,
+  security updates install daily, and it reboots at 09:30 UTC when one needs it, which
+  drops the VPN for a minute. PiHole and dnscrypt-proxy update on Sundays at about
+  10:30 UTC. `REBOOT_TIME` and `UPDATE_CALENDAR` at the top of `setup-host` change the
+  times.
 - Defaults such as the VM size and SSH key can be changed with the environment variables
   listed at the top of `azure-up`.
 

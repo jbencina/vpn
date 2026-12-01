@@ -137,6 +137,14 @@ install_packages() {
   apt_get install -y -q ca-certificates curl git iptables wireguard-tools qrencode bind9-dnsutils unattended-upgrades
 }
 
+# A new VM's image is weeks behind. Install everything pending now, rather than
+# waiting for the nightly security run (which skips non-security updates). The
+# options keep existing config files, so apt never stops to ask.
+upgrade_system() {
+  step "Installing pending system updates"
+  apt_get -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold dist-upgrade -y -q
+}
+
 # The VM has 1 GiB of RAM and dnscrypt-proxy is compiled from source.
 ensure_swap() {
   [ -z "$(swapon --show --noheadings)" ] || return 0
@@ -334,6 +342,7 @@ if [ "$mode" = verify ]; then
 fi
 
 install_packages
+upgrade_system
 ensure_swap
 free_port_53
 block_public_ports
