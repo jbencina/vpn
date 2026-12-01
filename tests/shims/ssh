@@ -10,7 +10,8 @@ for arg in "$@"; do
   case "$arg" in *@*) seen_dest=1 ;; esac
 done
 case "$*" in
-  *boot_id*) echo "boot-$(wc -l < "$SHIM_LOG" | tr -d ' ')" ;; # differs on every call, like a reboot
+  # Differs on every call, like a reboot, unless the test pins it to model a VM that never restarts.
+  *boot_id*) echo "${SSH_BOOT_ID:-boot-$(wc -l < "$SHIM_LOG" | tr -d ' ')}" ;;
 esac
 [ -z "${SSH_STDERR:-}" ] || echo "$SSH_STDERR" >&2
 if [ -n "${SSH_FAIL_MATCH:-}" ]; then

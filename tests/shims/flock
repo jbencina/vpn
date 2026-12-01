@@ -1,0 +1,3 @@
+#!/bin/bash
+# Fake flock: logs the call. macOS has no flock, and tests run one command at a time.
+echo "flock $*" >> "${SHIM_LOG:-/dev/null}"

@@ -7,6 +7,10 @@ case "${1:-}" in
   syncconf)
     # Like the real wg, read the config to the end so the process feeding it finishes first.
     cat "$3" > /dev/null
-    echo "wg $*" >> "${SHIM_LOG:-/dev/null}" ;;
+    echo "wg $*" >> "${SHIM_LOG:-/dev/null}"
+    if [ "${WG_SYNC_FAIL:-0}" = 1 ]; then
+      echo "Unable to modify interface: Operation not permitted" >&2
+      exit 1
+    fi ;;
   *) echo "wg $*" >> "${SHIM_LOG:-/dev/null}" ;;
 esac

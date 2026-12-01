@@ -22,7 +22,10 @@ sudo nano /etc/systemd/resolved.conf
 # Uncomment and set:
 DNSStubListener=no
 
-# Save and reboot
+# Save, then point the host at its real upstream resolver instead of the
+# listener that was just turned off, and restart the service:
+sudo ln -sf /run/systemd/resolve/resolv.conf /etc/resolv.conf
+sudo systemctl restart systemd-resolved
 ```
 
 ## Setup
@@ -55,6 +58,11 @@ dnscrypt-proxy (`172.20.0.3#5053`) as its upstream resolver via `FTLCONF_dns_ups
 Because that setting comes from the environment, it is pinned and cannot be changed in the
 admin UI — edit `docker-compose.yaml` to change upstreams.
 
+Docker publishes these ports on every interface of the host, and host firewalls such as
+`ufw` do not filter them. On a machine with a public IP address, block TCP/UDP 53 and TCP
+8080 from the internet with a firewall in front of it (a cloud security group or your
+router); otherwise it is a public DNS resolver with a public admin page.
+
 `FTLCONF_dns_listeningMode: 'ALL'` is required in bridge mode. PiHole's default (`LOCAL`)
 only answers clients on a subnet attached to its own interface, which is just
 `172.20.0.0/24` inside the container, so LAN clients would be refused.
@@ -84,21 +92,27 @@ the latest upstream release:
 `azure-up` builds a complete VPN server in any Azure region: a VM, a firewall, this
 PiHole + dnscrypt-proxy stack, and a WireGuard server with one client.
 
-Before the first run, log in with `az login` and make sure you have an SSH key at
-`~/.ssh/id_ed25519.pub`. The VM clones this repo from GitHub, so push the branch you are
-on first. Then:
+Before the first run:
+- install the [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli) and log
+  in with `az login`
+- have an SSH key at `~/.ssh/id_ed25519.pub`; if the key has a passphrase, load it first
+  with `ssh-add`, because the script cannot stop to ask for it
+- push the branch you are on: the VM clones this repo from GitHub
+
+Then:
 ```bash
 ./azure-up westus3            # client is named "phone"
 ./azure-up westus3 tablet     # or pick the first client's name
 ```
-The region is the short Azure name, such as `westus3` or `australiaeast`;
+The region is the short Azure name, such as `westus3` or `northeurope`;
 `az account list-locations -o table` lists them. The script first checks that the VM size
 is available there, which alone can take a minute or two, and creates nothing if it is not.
 The whole run takes several minutes and ends with a health check and a QR code to scan in
 the WireGuard app.
 
 Running the same command again is safe. It creates nothing new and keeps the WireGuard
-keys and clients, so the QR code stays valid. It does:
+keys and clients, so the QR code stays valid. If you named the first client, pass the same
+name again; otherwise a client named `phone` is added. It does:
 - resume a run that stopped partway
 - update the server to the pushed version of the branch
 - re-apply the SSH firewall rule for your current address
@@ -111,9 +125,9 @@ What it creates, all in a resource group named `vpn-<region>`:
   the public IP you ran the script from
 
 The scripts only ever act on resource groups they created and tagged
-(`managed-by=vpn-azure-up`); they refuse any other group and never stop or change
-existing VMs. They work in whichever subscription is active in `az`; `azure-up` prints its
-name before doing anything.
+(`managed-by=vpn-azure-up`); they refuse any other group and never touch a VM outside
+those groups. They work in the subscription that is active in `az` when they start, print
+its name, and stay on it for the whole run.
 
 Optional environment overrides:
 
@@ -136,6 +150,10 @@ sudo ~/vpn/vpn-client list            # names and tunnel addresses
 sudo ~/vpn/vpn-client remove laptop   # revoke it
 ```
 Client configs are kept in `/etc/wireguard/clients/`.
+
+Clients send all traffic through the VPN and use PiHole for DNS. The server carries IPv4
+only: IPv6 traffic also goes into the tunnel, where it is dropped, so it cannot leak around
+the VPN, and sites that are IPv6-only will not load.
 
 ### Admin page and SSH
 With the VPN connected, the PiHole admin page is at `http://10.15.20.1:8080/admin` and SSH
@@ -175,8 +193,10 @@ contact Azure or a server.
 
 ## WireGuard VPN
 `azure-up` sets up WireGuard for you. On a host you set up by hand, run
-`./setup-host --endpoint <public-ip>` from a clone of this repo (Ubuntu 24.04), or install
-[PiVPN](https://pivpn.io) on the same host:
+`./setup-host --endpoint <public-ip>` from a clone of this repo (Ubuntu 24.04). It does not
+configure a firewall, so first make sure only UDP 51820 and SSH can reach the host from the
+internet (see [Networking](#networking)). Or install [PiVPN](https://pivpn.io) on the same
+host:
 ```bash
 curl -L https://install.pivpn.io | bash
 ```

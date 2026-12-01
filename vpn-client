@@ -13,6 +13,10 @@ NAME_RE='^[a-zA-Z0-9][a-zA-Z0-9_-]{0,14}$'
 
 die() { echo "error: $*" >&2; exit 1; }
 
+# A file being written; removed if the script stops before it is moved into place.
+TMP_FILE=""
+trap '[ -z "$TMP_FILE" ] || rm -f "$TMP_FILE"' EXIT
+
 usage() {
   echo "usage: vpn-client add <name> | qr <name> | list | remove <name>" >&2
   exit 1
@@ -33,6 +37,13 @@ conf_value() { # key -> value of the first "<key> = <value>" line
 
 has_client() { grep -qxF "# client: $1" "$CONF"; }
 
+# One change at a time: a second add or remove waits here until the first has
+# finished, so neither can overwrite the other's edit of wg0.conf. Held until exit.
+lock() {
+  exec 9> "$WG_DIR/.lock"
+  flock 9
+}
+
 # Apply wg0.conf to the running interface without dropping connected clients.
 # Never apply an empty config: that would remove every client from the interface.
 reload() {
@@ -40,7 +51,8 @@ reload() {
   [ "${VPN_CLIENT_NO_RELOAD:-0}" = 1 ] && return 0
   stripped=$(wg-quick strip "$CONF") && [ -n "$stripped" ] ||
     die "$CONF was saved but not applied: wg-quick could not read it. Fix it, then run: systemctl restart wg-quick@wg0"
-  wg syncconf wg0 <(printf '%s\n' "$stripped")
+  wg syncconf wg0 <(printf '%s\n' "$stripped") ||
+    die "$CONF was saved but not applied to the running interface. To apply it, run: systemctl restart wg-quick@wg0"
 }
 
 cmd_add() {
@@ -49,6 +61,7 @@ cmd_add() {
   need_conf
   [ -r "$WG_DIR/server.pub" ] || die "missing $WG_DIR/server.pub"
   [ -r "$WG_DIR/endpoint" ] || die "missing $WG_DIR/endpoint"
+  lock
   if has_client "$name" || [ -e "$CLIENTS/$name.conf" ]; then
     die "client '$name' already exists"
   fi
@@ -77,7 +90,10 @@ cmd_add() {
   pub=$(printf '%s\n' "$priv" | wg pubkey)
   psk=$(wg genpsk)
 
-  cat > "$CLIENTS/$name.conf" <<EOF
+  # The client file appears only after the server has the peer, so a file that
+  # exists always belongs to a client the server knows.
+  TMP_FILE=$(mktemp "$CLIENTS/.$name.XXXXXX")
+  cat > "$TMP_FILE" <<EOF
 [Interface]
 PrivateKey = $priv
 Address = $ip/32
@@ -99,6 +115,8 @@ PublicKey = $pub
 PresharedKey = $psk
 AllowedIPs = $ip/32
 EOF
+  mv "$TMP_FILE" "$CLIENTS/$name.conf"
+  TMP_FILE=""
 
   reload
   echo "Added client '$name' at $ip"
@@ -120,16 +138,17 @@ cmd_list() {
 }
 
 cmd_remove() {
-  local name="$1" tmp
+  local name="$1"
   check_name "$name"
   need_conf
+  lock
   has_client "$name" || die "no such client '$name'"
 
   # Drop the client's block: its marker line through the end of the block (the
   # next blank line, the next client marker, or end of file), and the blank
   # line that precedes the marker.
   umask 077
-  tmp=$(mktemp "$WG_DIR/wg0.conf.XXXXXX")
+  TMP_FILE=$(mktemp "$WG_DIR/wg0.conf.XXXXXX")
   awk -v marker="# client: $name" '
     function flush() { if (blank) { print ""; blank = 0 } }
     skip && ($0 == "" || /^# client: /) { skip = 0 }
@@ -138,9 +157,10 @@ cmd_remove() {
     $0 == "" { flush(); blank = 1; next }
     { flush(); print }
     END { flush() }
-  ' "$CONF" > "$tmp"
-  chmod 600 "$tmp"
-  mv "$tmp" "$CONF"
+  ' "$CONF" > "$TMP_FILE"
+  chmod 600 "$TMP_FILE"
+  mv "$TMP_FILE" "$CONF"
+  TMP_FILE=""
   rm -f "$CLIENTS/$name.conf"
 
   reload
