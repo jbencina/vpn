@@ -1,6 +1,8 @@
 #!/bin/bash
 # Turn a fresh Ubuntu 26.04 host into the VPN server: Docker, the Pi-hole +
 # dnscrypt-proxy stack from this repo, and a WireGuard server with one client.
+# It also blocks DNS and the Pi-hole admin page on the public interface, and turns
+# on automatic updates (system packages daily, the containers weekly).
 # Run from a clone of this repo, as a normal user who can sudo:
 #
 #   ./setup-host --endpoint <public-ip-or-hostname> [--client <name>]
@@ -12,6 +14,10 @@ set -euo pipefail
 WG_DIR=/etc/wireguard
 WG_NET=10.15.20
 WG_PORT=51820
+# When the host may reboot itself for a kernel update, and when the containers are
+# updated, both in the host's time zone (UTC on Azure).
+REBOOT_TIME="${REBOOT_TIME:-09:30}"
+UPDATE_CALENDAR="${UPDATE_CALENDAR:-Sun 10:30}"
 CLIENT_NAME_RE='^[a-zA-Z0-9][a-zA-Z0-9_-]{0,14}$'
 REPO_DIR=$(cd "$(dirname "$0")" && pwd)
 
@@ -38,6 +44,65 @@ PostDown = iptables -D FORWARD -i %i -j ACCEPT; iptables -D FORWARD -o %i -m con
 EOF
 }
 
+# Docker publishes ports 53 and 8080 on every interface, past ufw, and Pi-hole answers
+# anyone. These rules drop that traffic when it arrives on the public interface, before
+# Docker sees it, so a mistake in the cloud firewall does not expose an open resolver
+# or the admin page. VPN clients are unaffected: they arrive on wg0.
+print_ports_unit() { # public-interface
+  local cmd flag rule prefix
+  cat <<EOF
+[Unit]
+Description=Block DNS and the Pi-hole admin page on the public interface ($1)
+Before=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+EOF
+  for flag in A D; do
+    for cmd in iptables ip6tables; do
+      # "-" lets a host without IPv6 start the unit, and makes stopping never fail.
+      case "$flag$cmd" in
+        Aiptables) prefix="ExecStart=" ;;
+        A*) prefix="ExecStart=-" ;;
+        *) prefix="ExecStop=-" ;;
+      esac
+      for rule in "udp --dport 53" "tcp --dport 53" "tcp --dport 8080"; do
+        echo "$prefix/usr/sbin/$cmd -w -t raw -$flag PREROUTING -i $1 -p $rule -j DROP"
+      done
+    done
+  done
+  printf '\n[Install]\nWantedBy=multi-user.target\n'
+}
+
+print_update_unit() { # service|timer
+  if [ "$1" = service ]; then
+    cat <<EOF
+[Unit]
+Description=Update Pi-hole and dnscrypt-proxy
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=$REPO_DIR/update-server
+EOF
+  else
+    cat <<EOF
+[Unit]
+Description=Weekly update of Pi-hole and dnscrypt-proxy
+
+[Timer]
+OnCalendar=$UPDATE_CALENDAR
+RandomizedDelaySec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+  fi
+}
+
 apt_get() {
   sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a \
     apt-get -o DPkg::Lock::Timeout=300 "$@"
@@ -56,11 +121,20 @@ apt_update() {
 
 # Write stdin to a root-only file.
 write_root_file() { sudo sh -c 'umask 077; cat > "$1"' sh "$1"; }
+# Write stdin to a root-owned file that anyone may read.
+write_system_file() { sudo tee "$1" > /dev/null; }
+
+public_iface() {
+  local iface
+  iface=$(ip -o -4 route show to default | awk 'NR == 1 { print $5 }')
+  [ -n "$iface" ] || die "could not find the default network interface"
+  echo "$iface"
+}
 
 install_packages() {
   step "Installing packages"
   apt_update
-  apt_get install -y -q ca-certificates curl git iptables wireguard-tools qrencode bind9-dnsutils
+  apt_get install -y -q ca-certificates curl git iptables wireguard-tools qrencode bind9-dnsutils unattended-upgrades
 }
 
 # The VM has 1 GiB of RAM and dnscrypt-proxy is compiled from source.
@@ -92,6 +166,31 @@ free_port_53() {
     [ "$i" -lt 10 ] || die "the host cannot resolve names after reconfiguring systemd-resolved"
     sleep 2
   done
+}
+
+block_public_ports() {
+  step "Blocking ports 53 and 8080 on the public interface"
+  local iface
+  iface=$(public_iface)
+  # Stop first, with the old unit, so rules for a previous interface are removed.
+  sudo systemctl stop vpn-public-ports.service 2> /dev/null || true
+  print_ports_unit "$iface" | write_system_file /etc/systemd/system/vpn-public-ports.service
+  sudo systemctl daemon-reload
+  sudo systemctl enable --now vpn-public-ports.service
+}
+
+# Security updates install themselves daily; the host reboots itself when one needs
+# it. The containers are pulled and rebuilt once a week.
+setup_auto_updates() {
+  step "Turning on automatic updates"
+  printf 'APT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgrade "1";\n' |
+    write_system_file /etc/apt/apt.conf.d/20auto-upgrades
+  printf 'Unattended-Upgrade::Automatic-Reboot "true";\nUnattended-Upgrade::Automatic-Reboot-Time "%s";\n' "$REBOOT_TIME" |
+    write_system_file /etc/apt/apt.conf.d/52vpn-auto-reboot
+  print_update_unit service | write_system_file /etc/systemd/system/vpn-update.service
+  print_update_unit timer | write_system_file /etc/systemd/system/vpn-update.timer
+  sudo systemctl daemon-reload
+  sudo systemctl enable --now vpn-update.timer
 }
 
 install_docker() {
@@ -127,8 +226,7 @@ setup_wireguard() { # endpoint
   local iface priv
   if ! sudo test -f "$WG_DIR/wg0.conf"; then
     step "Creating the WireGuard server"
-    iface=$(ip -o -4 route show to default | awk 'NR == 1 { print $5 }')
-    [ -n "$iface" ] || die "could not find the default network interface"
+    iface=$(public_iface)
     sudo install -d -m 700 "$WG_DIR"
     priv=$(wg genkey)
     print_wg_conf "$priv" "$iface" | write_root_file "$WG_DIR/wg0.conf"
@@ -142,8 +240,10 @@ setup_wireguard() { # endpoint
   sudo systemctl enable --now wg-quick@wg0
 }
 
+# The server config, not the client's file, says whether a client exists: the file
+# is deleted once the client has been set up (vpn-client forget).
 add_client() { # name
-  if sudo test -f "$WG_DIR/clients/$1.conf"; then
+  if sudo grep -qxF "# client: $1" "$WG_DIR/wg0.conf"; then
     echo "Client '$1' already exists"
   else
     step "Adding client '$1'"
@@ -169,6 +269,8 @@ run_checks() {
   forwarding_on() { [ "$(sysctl -n net.ipv4.ip_forward)" = 1 ]; }
   forward_rule() { sudo iptables -S FORWARD | grep -E -- '-i wg0 .*-j ACCEPT'; }
   nat_rule() { sudo iptables -t nat -S POSTROUTING | grep -F -- "-s $WG_NET.0/24 " | grep -F -- "-j MASQUERADE"; }
+  ports_blocked() { systemctl is-active --quiet vpn-public-ports.service && sudo iptables -w -t raw -S PREROUTING | grep -E -- '-p udp .*--dport 53 -j DROP'; }
+  auto_updates() { systemctl is-enabled --quiet vpn-update.timer && grep -q 'Automatic-Reboot "true"' /etc/apt/apt.conf.d/52vpn-auto-reboot; }
   tunnel_dns() { dig +short +time=3 +tries=2 "@$WG_NET.1" example.com | grep -E '^[0-9]+\.'; }
 
   check "Docker is running" systemctl is-active --quiet docker
@@ -179,6 +281,8 @@ run_checks() {
   check "Forwarding rule for wg0 is present" forward_rule
   check "NAT rule for $WG_NET.0/24 is present" nat_rule
   check "DNS answers on the tunnel address $WG_NET.1" tunnel_dns
+  check "Ports 53 and 8080 are blocked on the public interface" ports_blocked
+  check "Automatic updates are on" auto_updates
   if curl -fsS -o /dev/null --max-time 5 http://127.0.0.1:8080/admin/ 2> /dev/null; then
     echo "PASS  Pi-hole admin page answers on port 8080"
   else
@@ -232,10 +336,12 @@ fi
 install_packages
 ensure_swap
 free_port_53
+block_public_ports
 install_docker
 start_stack
 setup_wireguard "$endpoint"
 add_client "$client"
+setup_auto_updates
 step "Checking the server"
 verify || die "the server is not healthy; see the FAIL lines above"
 echo

@@ -2,6 +2,8 @@
 # Manage WireGuard clients on the VPN server. Run as root on the server:
 #   sudo ./vpn-client add <name>      create a client and add it to the server
 #   sudo ./vpn-client qr <name>       show the client's config as a QR code
+#   sudo ./vpn-client forget <name>   delete the client's key from the server; the
+#                                     client keeps working, but its QR code is gone
 #   sudo ./vpn-client list            list clients and their tunnel addresses
 #   sudo ./vpn-client remove <name>   revoke a client
 set -euo pipefail
@@ -18,7 +20,7 @@ TMP_FILE=""
 trap '[ -z "$TMP_FILE" ] || rm -f "$TMP_FILE"' EXIT
 
 usage() {
-  echo "usage: vpn-client add <name> | qr <name> | list | remove <name>" >&2
+  echo "usage: vpn-client add <name> | qr <name> | forget <name> | list | remove <name>" >&2
   exit 1
 }
 
@@ -125,8 +127,24 @@ EOF
 cmd_qr() {
   local name="$1"
   check_name "$name"
-  [ -r "$CLIENTS/$name.conf" ] || die "no such client '$name'"
+  need_conf
+  has_client "$name" || die "no such client '$name'"
+  [ -r "$CLIENTS/$name.conf" ] ||
+    die "the key for '$name' is no longer on the server (vpn-client forget); to get a new QR code, remove the client and add it again"
   qrencode -t ansiutf8 < "$CLIENTS/$name.conf"
+}
+
+# The client's file holds its private key, which the server never needs: it is kept
+# only to show the QR code. Once the client is set up, deleting it means someone who
+# breaks into the server cannot copy the client's identity.
+cmd_forget() {
+  local name="$1"
+  check_name "$name"
+  need_conf
+  lock
+  has_client "$name" || die "no such client '$name'"
+  rm -f "$CLIENTS/$name.conf"
+  echo "Deleted the key for '$name' from the server; the client itself still works"
 }
 
 cmd_list() {
@@ -170,6 +188,7 @@ cmd_remove() {
 case "${1:-}" in
   add)    [ $# -eq 2 ] || usage; cmd_add "$2" ;;
   qr)     [ $# -eq 2 ] || usage; cmd_qr "$2" ;;
+  forget) [ $# -eq 2 ] || usage; cmd_forget "$2" ;;
   remove) [ $# -eq 2 ] || usage; cmd_remove "$2" ;;
   list)   [ $# -eq 1 ] || usage; cmd_list ;;
   *)      usage ;;

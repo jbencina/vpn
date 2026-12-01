@@ -126,6 +126,23 @@ test_qr_unknown() {
   assert_eq 1 "$rc" "exit status"
   assert_contains "$err" "no such client" "stderr"
 }
+# The server keeps a client's private key only to show the QR code; forget deletes it
+# without disconnecting the client or freeing its name.
+test_forget() {
+  wg_fixture
+  vc add phone >/dev/null
+  local before err; before=$(cat "$WG_DIR/wg0.conf")
+  vc forget phone >/dev/null 2>&1 || must_succeed
+  assert_eq "" "$(ls -A "$WG_DIR/clients")" "files under clients/"
+  assert_eq "$before" "$(cat "$WG_DIR/wg0.conf")" "wg0.conf after forget"
+  assert_eq "phone 10.15.20.2" "$(vc list 2>&1)" "list output"
+  err=$(vc qr phone 2>&1 >/dev/null)
+  assert_contains "$err" "no longer on the server" "qr after forget"
+  assert_fails "adding the same name again" vc add phone
+  assert_fails "forgetting an unknown client" vc forget nobody
+  vc remove phone >/dev/null 2>&1 || must_succeed
+  assert_eq "" "$(vc list 2>&1)" "list output after remove"
+}
 test_list() {
   wg_fixture
   vc add phone >/dev/null; vc add laptop >/dev/null
@@ -388,6 +405,25 @@ test_up_resume() {
   assert_eq 0 "$(count_lines '^ssh-keygen')" "known_hosts edits"
   assert_order "setup-host --endpoint 203.0.113.7 --client phone" "systemctl reboot" "setup-host --verify" "vpn-client qr phone"
 }
+# The client's key is deleted from the server only on an explicit yes.
+test_up_offers_to_forget_the_key() {
+  local out
+  out=$(up westus3 2>&1) || must_succeed
+  assert_not_contains "$(shim_log)" "vpn-client forget" "shim log with no answer"
+  assert_contains "$out" "Key kept" "output with no answer"
+  out=$(echo y | up westus3 2>&1) || must_succeed
+  assert_not_contains "$(shim_log)" "vpn-client forget" "shim log after 'y'"
+  out=$(echo yes | up westus3 2>&1) || must_succeed
+  assert_order "vpn-client qr phone" "vpn-client forget phone"
+}
+# On a re-run after the key was deleted there is no QR code to show, and that is not an error.
+test_up_rerun_after_key_forgotten() {
+  local out
+  out=$(AZ_GROUP_EXISTS=true AZ_VM_EXISTS=1 SSH_FAIL_MATCH="test -e" up westus3 2>&1) || must_succeed
+  assert_contains "$out" "its key is no longer on the server" "output"
+  assert_contains "$out" "VPN is up in westus3" "summary"
+  assert_not_contains "$(shim_log)" "vpn-client qr" "shim log"
+}
 test_up_vm_check_error() {
   AZ_GROUP_EXISTS=true AZ_VM_SHOW_RC=1 expect_up_fails "could not check" westus3
   assert_eq "" "$(az_mutations)" "mutating az calls"
@@ -530,7 +566,8 @@ for t in $(declare -F | awk '{print $3}' | grep '^test_'); do
   out=$(
     export WG_DIR="$TMP/wg" SHIM_LOG="$TMP/shim.log" TEST_TMP="$TMP"
     : > "$SHIM_LOG"
-    "$t"
+    # No test waits for typed input; one that needs an answer pipes it in.
+    "$t" < /dev/null
     [ "$OK" = 1 ]
   ) && rc=0 || rc=1
   rm -rf "$TMP"

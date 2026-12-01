@@ -60,7 +60,8 @@ publishes ports 53 (TCP/UDP) and 8080 to the host; the admin page is at
 
 On a machine with a public IP address, block ports 53 and 8080 from the internet with a
 cloud firewall or router. Docker publishes them on every interface and `ufw` does not
-filter them.
+filter them. `setup-host` (and so `azure-up`) also blocks both ports on the host's public
+network interface, as a second layer; the manual DNS-only install does not.
 
 Settings in `docker-compose.yaml`:
 - `FTLCONF_dns_upstreams` points PiHole at dnscrypt-proxy (`172.20.0.3#5053`). It is pinned
@@ -112,9 +113,16 @@ Good to know:
 - The firewall allows WireGuard (UDP 51820) from anywhere and SSH only from the address
   you ran the script from. Nothing else is open; do not open ports 53 or 8080.
 - The first client is named `phone`. To choose a name, add it: `./azure-up westus3 tablet`.
+- After the QR code, `azure-up` offers to delete the client's key from the server. Say
+  `yes` once the app shows the tunnel: the server only keeps the key to show the QR code,
+  and the phone keeps working without it.
 - Running `azure-up` again is safe. It updates the server to what you have pushed, allows
   SSH from your current address, and reboots the VM. Keys and clients are kept. If you
   chose a client name, pass it again.
+- The server updates itself. Security updates install daily, and it reboots at 09:30 UTC
+  when one needs it, which drops the VPN for a minute. PiHole and dnscrypt-proxy update
+  on Sundays at about 10:30 UTC. `REBOOT_TIME` and `UPDATE_CALENDAR` at the top of
+  `setup-host` change the times.
 - Defaults such as the VM size and SSH key can be changed with the environment variables
   listed at the top of `azure-up`.
 
@@ -124,11 +132,15 @@ With the VPN connected, the admin page is at `http://10.15.20.1:8080/admin` and 
 ```bash
 sudo ~/vpn/vpn-client add laptop                  # add a client
 sudo ~/vpn/vpn-client qr laptop                   # show its QR code
+sudo ~/vpn/vpn-client forget laptop               # after scanning: delete its key from the server
 sudo ~/vpn/vpn-client list                        # list clients
 sudo ~/vpn/vpn-client remove laptop               # revoke a client
 sudo docker exec -it pihole pihole setpassword    # set the admin password
-~/vpn/update-server                               # update PiHole and dnscrypt-proxy
+~/vpn/update-server                               # update PiHole and dnscrypt-proxy now
 ```
+A client whose key was deleted keeps working, but its QR code cannot be shown again. If
+you lose the phone's config, remove the client and add it again.
+
 The VPN carries IPv4 only. IPv6 is blocked so it cannot leak around the VPN.
 
 ### Tests
@@ -146,8 +158,10 @@ client named `phone` (add `--client <name>` to choose another name). Show that c
 QR code with `sudo ./vpn-client qr phone`. The commands under
 [On the server](#on-the-server) work here too, from wherever you cloned the repo.
 
-It does not set up a firewall, so see [Networking](#networking) first. Allow UDP 51820
-in for WireGuard.
+It blocks ports 53 and 8080 on the public network interface and turns on the automatic
+updates described above. It does not set up any other firewall: allow UDP 51820 in for
+WireGuard, and see [Networking](#networking). Because of that block, do not use it for a
+DNS server that LAN clients reach directly; follow the manual steps instead.
 
 ## Verify DoH
 Visit https://1.1.1.1/help to confirm DNS over HTTPS is working.

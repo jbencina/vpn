@@ -147,6 +147,20 @@ reboot_vm() {
   die "$ip did not come back after the reboot"
 }
 
+# The server keeps the client's private key only to show the QR code. Anything but
+# "yes" (including no answer at all) keeps it.
+offer_to_forget() {
+  local answer=""
+  printf "Once the app shows the tunnel, type 'yes' to delete the client's key from the server: "
+  read -r answer || true
+  if [ "$answer" = yes ]; then
+    ssh_vm "sudo ~/vpn/vpn-client forget $client"
+  else
+    echo
+    echo "Key kept. Delete it later with: ssh $ADMIN_USER@$ip \"sudo ~/vpn/vpn-client forget $client\""
+  fi
+}
+
 provision() {
   local vm_exists=false rc=0 ref repo
 
@@ -220,8 +234,13 @@ fi
     die "health check failed after the reboot; see the FAIL lines above"
 
   echo
-  echo "Scan this in the WireGuard app:"
-  ssh_vm "sudo ~/vpn/vpn-client qr $client"
+  if ssh_vm "sudo test -e /etc/wireguard/clients/$client.conf"; then
+    echo "Scan this in the WireGuard app:"
+    ssh_vm "sudo ~/vpn/vpn-client qr $client"
+    offer_to_forget
+  else
+    echo "Client '$client' is already set up; its key is no longer on the server."
+  fi
 
   cat <<SUMMARY
 
@@ -231,6 +250,7 @@ VPN is up in $region.
   Pi-hole admin:  http://10.15.20.1:8080/admin   (through the tunnel)
   Admin password: ssh -t $ADMIN_USER@$ip "sudo docker exec -it pihole pihole setpassword"   (sets a new one)
   More clients:   ssh $ADMIN_USER@$ip "sudo ~/vpn/vpn-client add <name> && sudo ~/vpn/vpn-client qr <name>"
+  After scanning: ssh $ADMIN_USER@$ip "sudo ~/vpn/vpn-client forget <name>"   (deletes the client's key from the server)
   Remove client:  ssh $ADMIN_USER@$ip "sudo ~/vpn/vpn-client remove <name>"
   Tear down:      ./azure-down $region
 SUMMARY
