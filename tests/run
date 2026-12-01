@@ -361,6 +361,60 @@ test_up_verify_fails() {
   assert_not_contains "$(shim_log)" "vpn-client qr" "shim log"
 }
 
+# ---------------------------------------------------------------- azure-down
+AZ_DOWN_ALLOWED='^az (group exists|group show|resource list|vm show|group delete)( |$)'
+down() { "$ROOT/azure-down" "$@"; }
+
+test_down_confirmed() {
+  local out rc=0
+  out=$(echo vpn-westus3 | AZ_GROUP_EXISTS=true down westus3 2>&1) || rc=$?
+  assert_eq 0 "$rc" "exit status"
+  assert_order "az resource list -g vpn-westus3" "az group delete -n vpn-westus3 --yes" "ssh-keygen -R 203.0.113.7"
+  assert_eq 1 "$(count_lines '^az group delete')" "delete calls"
+}
+test_down_wrong_answer() {
+  local answer rc
+  for answer in yes "" westus3 VPN-WESTUS3 "vpn-westus3 extra"; do
+    rc=0
+    echo "$answer" | AZ_GROUP_EXISTS=true down westus3 >/dev/null 2>&1 || rc=$?
+    assert_eq 1 "$rc" "exit status for answer '$answer'"
+  done
+  rc=0
+  AZ_GROUP_EXISTS=true down westus3 </dev/null >/dev/null 2>&1 || rc=$?
+  assert_eq 1 "$rc" "exit status with no input"
+  assert_eq 0 "$(count_lines '^az group delete')" "delete calls"
+  [ "$(count_lines '^az resource list')" -ge 1 ] || { OK=0; echo "    expected the script to reach the prompt"; }
+}
+test_down_foreign_group() {
+  local err rc=0
+  err=$(echo vpn-westus3 | AZ_GROUP_EXISTS=true AZ_GROUP_TAG="" down westus3 2>&1 >/dev/null) || rc=$?
+  assert_eq 1 "$rc" "exit status"
+  assert_contains "$err" "refusing to delete it" "stderr"
+  assert_eq 0 "$(count_lines '^az group delete')" "delete calls"
+  assert_eq 0 "$(count_lines '^az resource list')" "resource list calls"
+}
+test_down_missing_group() {
+  local err rc=0
+  err=$(echo vpn-westus3 | AZ_GROUP_EXISTS=false down westus3 2>&1 >/dev/null) || rc=$?
+  assert_eq 1 "$rc" "exit status"
+  assert_contains "$err" "no resource group 'vpn-westus3'" "stderr"
+  assert_eq 0 "$(count_lines '^az group delete')" "delete calls"
+}
+test_down_bad_region() {
+  local rc=0
+  echo x | down "west us" >/dev/null 2>&1 || rc=$?
+  assert_eq 1 "$rc" "exit status"
+  rc=0
+  down >/dev/null 2>&1 || rc=$?
+  assert_eq 1 "$rc" "exit status with no arguments"
+  assert_eq "" "$(shim_log)" "shim log"
+}
+test_down_allowlist() {
+  echo vpn-westus3 | AZ_GROUP_EXISTS=true down westus3 >/dev/null 2>&1
+  assert_eq "" "$(grep '^az ' "$SHIM_LOG" | grep -v -E "$AZ_DOWN_ALLOWED")" "az calls outside the allowlist"
+  assert_eq "az group delete -n vpn-westus3 --yes" "$(grep '^az ' "$SHIM_LOG" | grep -E 'delete|stop|deallocate|restart|update')" "destructive az calls"
+}
+
 # -------------------------------------------------------------------- syntax
 test_syntax() {
   local f out
