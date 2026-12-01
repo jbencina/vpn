@@ -1,0 +1,2 @@
+#!/bin/bash
+echo "wg-quick $*" >> "${SHIM_LOG:-/dev/null}"

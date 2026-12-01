@@ -1,0 +1,2 @@
+#!/bin/bash
+{ echo "qrencode $*"; cat; } >> "${SHIM_LOG:-/dev/null}"

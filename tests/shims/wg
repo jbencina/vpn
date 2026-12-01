@@ -1,0 +1,12 @@
+#!/bin/bash
+# Fake `wg` for tests: throwaway keys; everything else is logged.
+case "${1:-}" in
+  genkey) echo "PRIV$RANDOM$RANDOM" ;;
+  pubkey) read -r key; echo "PUB-$key" ;;
+  genpsk) echo "PSK$RANDOM$RANDOM" ;;
+  syncconf)
+    # Like the real wg, read the config to the end so the process feeding it finishes first.
+    cat "$3" > /dev/null
+    echo "wg $*" >> "${SHIM_LOG:-/dev/null}" ;;
+  *) echo "wg $*" >> "${SHIM_LOG:-/dev/null}" ;;
+esac

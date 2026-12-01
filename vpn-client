@@ -1,0 +1,152 @@
+#!/bin/bash
+# Manage WireGuard clients on the VPN server. Run as root on the server:
+#   sudo ./vpn-client add <name>      create a client and add it to the server
+#   sudo ./vpn-client qr <name>       show the client's config as a QR code
+#   sudo ./vpn-client list            list clients and their tunnel addresses
+#   sudo ./vpn-client remove <name>   revoke a client
+set -euo pipefail
+
+WG_DIR="${WG_DIR:-/etc/wireguard}"
+CONF="$WG_DIR/wg0.conf"
+CLIENTS="$WG_DIR/clients"
+NAME_RE='^[a-zA-Z0-9][a-zA-Z0-9_-]{0,14}$'
+
+die() { echo "error: $*" >&2; exit 1; }
+
+usage() {
+  echo "usage: vpn-client add <name> | qr <name> | list | remove <name>" >&2
+  exit 1
+}
+
+check_name() {
+  [[ "$1" =~ $NAME_RE ]] ||
+    die "invalid client name '$1': use letters, digits, _ and -, at most 15 characters, starting with a letter or digit"
+}
+
+need_conf() {
+  [ -r "$CONF" ] || die "cannot read $CONF (run with sudo, after setup-host)"
+}
+
+conf_value() { # key -> value of the first "<key> = <value>" line
+  awk -F' *= *' -v key="$1" '$1 == key { print $2; exit }' "$CONF"
+}
+
+has_client() { grep -qxF "# client: $1" "$CONF"; }
+
+# Apply wg0.conf to the running interface without dropping connected clients.
+reload() {
+  [ "${VPN_CLIENT_NO_RELOAD:-0}" = 1 ] && return 0
+  wg syncconf wg0 <(wg-quick strip wg0)
+}
+
+cmd_add() {
+  local name="$1" address prefix port endpoint server_pub n ip="" priv pub psk
+  check_name "$name"
+  need_conf
+  [ -r "$WG_DIR/server.pub" ] || die "missing $WG_DIR/server.pub"
+  [ -r "$WG_DIR/endpoint" ] || die "missing $WG_DIR/endpoint"
+  if has_client "$name" || [ -e "$CLIENTS/$name.conf" ]; then
+    die "client '$name' already exists"
+  fi
+
+  address=$(conf_value Address)
+  prefix="${address%.*}"
+  port=$(conf_value ListenPort)
+  endpoint=$(cat "$WG_DIR/endpoint")
+  server_pub=$(cat "$WG_DIR/server.pub")
+  [ -n "$prefix" ] && [ -n "$port" ] || die "$CONF has no Address or ListenPort"
+
+  n=2
+  while [ "$n" -le 254 ]; do
+    if ! grep -qxF "AllowedIPs = $prefix.$n/32" "$CONF"; then
+      ip="$prefix.$n"
+      break
+    fi
+    n=$((n + 1))
+  done
+  [ -n "$ip" ] || die "no free address left in $prefix.0/24"
+
+  umask 077
+  mkdir -p "$CLIENTS"
+  chmod 700 "$CLIENTS"
+  priv=$(wg genkey)
+  pub=$(printf '%s\n' "$priv" | wg pubkey)
+  psk=$(wg genpsk)
+
+  cat > "$CLIENTS/$name.conf" <<EOF
+[Interface]
+PrivateKey = $priv
+Address = $ip/32
+DNS = $prefix.1
+
+[Peer]
+PublicKey = $server_pub
+PresharedKey = $psk
+Endpoint = $endpoint:$port
+AllowedIPs = 0.0.0.0/0, ::/0
+PersistentKeepalive = 25
+EOF
+
+  cat >> "$CONF" <<EOF
+
+# client: $name
+[Peer]
+PublicKey = $pub
+PresharedKey = $psk
+AllowedIPs = $ip/32
+EOF
+
+  reload
+  echo "Added client '$name' at $ip"
+}
+
+cmd_qr() {
+  local name="$1"
+  check_name "$name"
+  [ -r "$CLIENTS/$name.conf" ] || die "no such client '$name'"
+  qrencode -t ansiutf8 < "$CLIENTS/$name.conf"
+}
+
+cmd_list() {
+  need_conf
+  awk '
+    /^# client: / { name = substr($0, 11); next }
+    name != "" && /^AllowedIPs = / { sub(/\/32$/, "", $3); print name, $3; name = "" }
+  ' "$CONF"
+}
+
+cmd_remove() {
+  local name="$1" tmp
+  check_name "$name"
+  need_conf
+  has_client "$name" || die "no such client '$name'"
+
+  # Drop the client's block: its marker line through the end of the block (the
+  # next blank line, the next client marker, or end of file), and the blank
+  # line that precedes the marker.
+  umask 077
+  tmp=$(mktemp "$WG_DIR/wg0.conf.XXXXXX")
+  awk -v marker="# client: $name" '
+    function flush() { if (blank) { print ""; blank = 0 } }
+    skip && ($0 == "" || /^# client: /) { skip = 0 }
+    skip { next }
+    $0 == marker { blank = 0; skip = 1; next }
+    $0 == "" { flush(); blank = 1; next }
+    { flush(); print }
+    END { flush() }
+  ' "$CONF" > "$tmp"
+  chmod 600 "$tmp"
+  mv "$tmp" "$CONF"
+  rm -f "$CLIENTS/$name.conf"
+
+  reload
+  echo "Removed client '$name'"
+}
+
+case "${1:-}" in
+  add)    [ $# -eq 2 ] || usage; cmd_add "$2" ;;
+  qr)     [ $# -eq 2 ] || usage; cmd_qr "$2" ;;
+  remove) [ $# -eq 2 ] || usage; cmd_remove "$2" ;;
+  list)   [ $# -eq 1 ] || usage; cmd_list ;;
+  *)      usage ;;
+esac

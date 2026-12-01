@@ -1,0 +1,213 @@
+#!/bin/bash
+# Test runner. Usage: tests/run [name-filter]
+# Nothing here touches Azure or a real server: tests/shims is first on PATH and
+# provides fakes for az, ssh, curl, wg, wg-quick, qrencode and ssh-keygen.
+set -u
+cd "$(dirname "$0")/.." || exit 1
+ROOT=$PWD
+export PATH="$ROOT/tests/shims:$PATH"
+FILTER="${1:-}"
+
+OK=1
+assert_eq() { # expected actual label
+  if [ "$1" != "$2" ]; then
+    OK=0
+    printf '    %s\n      expected: %s\n      actual:   %s\n' "$3" "$1" "$2"
+  fi
+}
+assert_contains() { # haystack needle label
+  case "$1" in
+    *"$2"*) ;;
+    *) OK=0; printf '    %s: missing "%s"\n' "$3" "$2" ;;
+  esac
+}
+assert_not_contains() { # haystack needle label
+  case "$1" in
+    *"$2"*) OK=0; printf '    %s: unexpected "%s"\n' "$3" "$2" ;;
+  esac
+}
+assert_fails() { # label cmd...
+  local label="$1"; shift
+  if "$@" >/dev/null 2>&1; then
+    OK=0
+    printf '    %s: expected a non-zero exit\n' "$label"
+  fi
+}
+mode_of() { ls -l "$1" | cut -c1-10; }
+
+# ---------------------------------------------------------------- vpn-client
+wg_fixture() {
+  mkdir -p "$WG_DIR"
+  printf '[Interface]\nAddress = 10.15.20.1/24\nListenPort = 51820\nPrivateKey = SERVERPRIV\n' > "$WG_DIR/wg0.conf"
+  echo SERVERPUB > "$WG_DIR/server.pub"
+  echo 203.0.113.7 > "$WG_DIR/endpoint"
+}
+seed_peer() { # n
+  printf '\n# client: seed%s\n[Peer]\nPublicKey = P%s\nPresharedKey = S%s\nAllowedIPs = 10.15.20.%s/32\n' "$1" "$1" "$1" "$1" >> "$WG_DIR/wg0.conf"
+}
+vc() { VPN_CLIENT_NO_RELOAD=1 "$ROOT/vpn-client" "$@"; }
+
+test_add_first_client() {
+  wg_fixture
+  vc add phone >/dev/null
+  local c; c=$(cat "$WG_DIR/clients/phone.conf" 2>&1)
+  assert_contains "$c" "Address = 10.15.20.2/32" "client conf"
+  assert_contains "$c" "DNS = 10.15.20.1" "client conf"
+  assert_contains "$c" "PublicKey = SERVERPUB" "client conf"
+  assert_contains "$c" "Endpoint = 203.0.113.7:51820" "client conf"
+  assert_contains "$c" "AllowedIPs = 0.0.0.0/0, ::/0" "client conf"
+  assert_contains "$c" "PersistentKeepalive = 25" "client conf"
+  local s; s=$(cat "$WG_DIR/wg0.conf")
+  assert_contains "$s" "# client: phone" "server conf"
+  assert_contains "$s" "AllowedIPs = 10.15.20.2/32" "server conf"
+  assert_eq "-rw-------" "$(mode_of "$WG_DIR/clients/phone.conf" 2>&1)" "client conf mode"
+}
+test_add_second_client() {
+  wg_fixture
+  vc add phone >/dev/null; vc add laptop >/dev/null
+  assert_contains "$(cat "$WG_DIR/clients/laptop.conf" 2>&1)" "Address = 10.15.20.3/32" "laptop conf"
+}
+test_add_reuses_gap() {
+  wg_fixture; seed_peer 2; seed_peer 4
+  vc add x >/dev/null
+  assert_contains "$(cat "$WG_DIR/clients/x.conf" 2>&1)" "Address = 10.15.20.3/32" "x conf"
+}
+test_add_duplicate() {
+  wg_fixture
+  vc add phone >/dev/null
+  assert_contains "$(cat "$WG_DIR/wg0.conf")" "# client: phone" "wg0.conf after first add"
+  local before; before=$(cat "$WG_DIR/wg0.conf")
+  assert_fails "second add" vc add phone
+  assert_eq "$before" "$(cat "$WG_DIR/wg0.conf")" "wg0.conf after duplicate add"
+}
+BAD_NAMES=("" "-x" "a b" "a/b" "abcdefghijklmnop" "../x")
+test_add_bad_names() {
+  wg_fixture
+  local n
+  for n in "${BAD_NAMES[@]}"; do
+    assert_fails "add '$n'" vc add "$n"
+  done
+  assert_eq "" "$(ls -A "$WG_DIR/clients" 2>/dev/null)" "files under clients/"
+  assert_not_contains "$(cat "$WG_DIR/wg0.conf")" "[Peer]" "wg0.conf"
+  # A 15-character name is the longest allowed, so the rejections above are about the names.
+  vc add abcdefghijklmno >/dev/null 2>&1
+  assert_contains "$(cat "$WG_DIR/wg0.conf")" "# client: abcdefghijklmno" "wg0.conf after valid add"
+}
+test_add_subnet_full() {
+  wg_fixture
+  local n=2
+  while [ $n -le 254 ]; do seed_peer $n; n=$((n + 1)); done
+  local before err rc=0; before=$(cat "$WG_DIR/wg0.conf")
+  err=$(vc add late 2>&1 >/dev/null) || rc=$?
+  assert_eq 1 "$rc" "exit status"
+  assert_contains "$err" "no free address" "stderr"
+  assert_eq "$before" "$(cat "$WG_DIR/wg0.conf")" "wg0.conf when full"
+}
+test_add_reloads() {
+  wg_fixture
+  "$ROOT/vpn-client" add phone >/dev/null
+  assert_contains "$(cat "$SHIM_LOG" 2>/dev/null)" "syncconf wg0" "shim log"
+}
+test_qr() {
+  wg_fixture
+  vc add phone >/dev/null
+  vc qr phone
+  local log; log=$(cat "$SHIM_LOG" 2>/dev/null)
+  assert_contains "$log" "qrencode -t ansiutf8" "shim log"
+  assert_contains "$log" "$(grep '^PrivateKey' "$WG_DIR/clients/phone.conf" 2>/dev/null || echo MISSING-KEY)" "shim log"
+}
+test_qr_unknown() {
+  wg_fixture
+  local err rc=0
+  err=$(vc qr nobody 2>&1 >/dev/null) || rc=$?
+  assert_eq 1 "$rc" "exit status"
+  assert_contains "$err" "no such client" "stderr"
+}
+test_list() {
+  wg_fixture
+  vc add phone >/dev/null; vc add laptop >/dev/null
+  assert_eq "$(printf 'phone 10.15.20.2\nlaptop 10.15.20.3')" "$(vc list 2>&1)" "list output"
+}
+test_remove() {
+  wg_fixture
+  vc add phone >/dev/null; vc add laptop >/dev/null
+  local laptop_before lines_before rc=0
+  laptop_before=$(sed -n '/^# client: laptop$/,$p' "$WG_DIR/wg0.conf")
+  lines_before=$(wc -l < "$WG_DIR/wg0.conf" | tr -d ' ')
+  vc remove phone >/dev/null 2>&1 || rc=$?
+  assert_eq 0 "$rc" "exit status"
+  [ -e "$WG_DIR/clients/phone.conf" ] && { OK=0; echo "    clients/phone.conf still exists"; }
+  local s; s=$(cat "$WG_DIR/wg0.conf")
+  assert_not_contains "$s" "# client: phone" "wg0.conf"
+  assert_not_contains "$s" "AllowedIPs = 10.15.20.2/32" "wg0.conf"
+  assert_eq "$(printf '[Interface]\nAddress = 10.15.20.1/24\nListenPort = 51820\nPrivateKey = SERVERPRIV')" "$(head -4 "$WG_DIR/wg0.conf")" "[Interface] section"
+  assert_eq "$laptop_before" "$(sed -n '/^# client: laptop$/,$p' "$WG_DIR/wg0.conf")" "laptop block"
+  assert_eq "$((lines_before - 6))" "$(wc -l < "$WG_DIR/wg0.conf" | tr -d ' ')" "line count"
+  assert_eq "-rw-------" "$(mode_of "$WG_DIR/wg0.conf")" "wg0.conf mode"
+  assert_eq "laptop 10.15.20.3" "$(vc list 2>&1)" "list output"
+}
+test_remove_similar_name() {
+  wg_fixture
+  vc add phone >/dev/null; vc add phone2 >/dev/null
+  vc remove phone >/dev/null 2>&1
+  assert_contains "$(cat "$WG_DIR/wg0.conf")" "# client: phone2" "wg0.conf"
+  [ -e "$WG_DIR/clients/phone2.conf" ] || { OK=0; echo "    clients/phone2.conf is gone"; }
+  assert_eq "phone2 10.15.20.3" "$(vc list 2>&1)" "list output"
+}
+test_remove_unknown() {
+  wg_fixture
+  vc add phone >/dev/null
+  local before err rc=0; before=$(cat "$WG_DIR/wg0.conf")
+  err=$(vc remove nobody 2>&1 >/dev/null) || rc=$?
+  assert_eq 1 "$rc" "exit status"
+  assert_contains "$err" "no such client" "stderr"
+  assert_eq "$before" "$(cat "$WG_DIR/wg0.conf")" "wg0.conf"
+}
+test_remove_then_add() {
+  wg_fixture
+  vc add phone >/dev/null; vc add laptop >/dev/null
+  vc remove phone >/dev/null 2>&1
+  vc add tablet >/dev/null
+  assert_contains "$(cat "$WG_DIR/clients/tablet.conf" 2>&1)" "Address = 10.15.20.2/32" "tablet conf"
+}
+test_remove_reloads() {
+  wg_fixture
+  vc add phone >/dev/null
+  : > "$SHIM_LOG"
+  "$ROOT/vpn-client" remove phone >/dev/null 2>&1
+  assert_contains "$(cat "$SHIM_LOG" 2>/dev/null)" "syncconf wg0" "shim log after remove"
+}
+
+# -------------------------------------------------------------------- syntax
+test_syntax() {
+  local f out
+  for f in vpn-client setup-host azure-up azure-down; do
+    [ -e "$ROOT/$f" ] || continue
+    out=$(bash -n "$ROOT/$f" 2>&1) || { OK=0; echo "    bash -n $f: $out"; }
+    [ -x "$ROOT/$f" ] || { OK=0; echo "    $f is not executable"; }
+    if command -v shellcheck >/dev/null 2>&1; then
+      out=$(shellcheck "$ROOT/$f" 2>&1) || { OK=0; echo "    shellcheck $f: $out"; }
+    fi
+  done
+}
+
+# -------------------------------------------------------------------- runner
+passed=0; failed=0
+for t in $(declare -F | awk '{print $3}' | grep '^test_'); do
+  case "$t" in *"$FILTER"*) ;; *) continue ;; esac
+  TMP=$(mktemp -d)
+  out=$(
+    export WG_DIR="$TMP/wg" SHIM_LOG="$TMP/shim.log" TEST_TMP="$TMP"
+    : > "$SHIM_LOG"
+    "$t"
+    [ "$OK" = 1 ]
+  ) && rc=0 || rc=1
+  rm -rf "$TMP"
+  if [ $rc = 0 ]; then
+    passed=$((passed + 1)); echo "PASS $t"
+  else
+    failed=$((failed + 1)); echo "FAIL $t"; [ -n "$out" ] && echo "$out"
+  fi
+done
+echo "$passed passed, $failed failed"
+[ "$failed" = 0 ]
