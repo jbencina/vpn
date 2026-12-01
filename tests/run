@@ -1,7 +1,7 @@
 #!/bin/bash
 # Test runner. Usage: tests/run [name-filter]
 # Nothing here touches Azure or a real server: tests/shims is first on PATH and
-# provides fakes for az, ssh, curl, wg, wg-quick, qrencode and ssh-keygen.
+# provides fakes for az, ssh, git, curl, cat, flock, wg, wg-quick, qrencode and ssh-keygen.
 set -u
 cd "$(dirname "$0")/.." || exit 1
 ROOT=$PWD
@@ -204,10 +204,12 @@ test_remove_only_client() {
 # treat an existing file as a finished client, and its QR code would not connect.
 test_add_failure_leaves_no_client_file() {
   wg_fixture
-  chmod 444 "$WG_DIR/wg0.conf"
-  assert_fails "add with an unwritable wg0.conf" vc add phone
+  local before; before=$(cat "$WG_DIR/wg0.conf")
+  # add copies stdin twice: first into the client file, then onto wg0.conf. Fail the second.
+  assert_fails "add when wg0.conf cannot be written" \
+    env CAT_FAIL_STDIN=2 CAT_FAIL_COUNT="$WG_DIR/cat-count" VPN_CLIENT_NO_RELOAD=1 "$ROOT/vpn-client" add phone
   assert_eq "" "$(ls -A "$WG_DIR/clients" 2>/dev/null)" "files under clients/"
-  chmod 600 "$WG_DIR/wg0.conf"
+  assert_eq "$before" "$(cat "$WG_DIR/wg0.conf")" "wg0.conf after the failed add"
   vc add phone >/dev/null 2>&1
   assert_contains "$(cat "$WG_DIR/clients/phone.conf" 2>&1)" "Address = 10.15.20.2/32" "client conf after retry"
 }

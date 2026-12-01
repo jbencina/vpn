@@ -1,0 +1,13 @@
+#!/bin/bash
+# Fake `cat`: the real one, except that with CAT_FAIL_STDIN=<n> the n-th call that
+# copies stdin (no arguments) fails, as a write to a full or read-only disk would.
+# This works for root too, which file permissions do not stop.
+if [ $# -eq 0 ] && [ -n "${CAT_FAIL_STDIN:-}" ]; then
+  count=$(($(/bin/cat "$CAT_FAIL_COUNT" 2>/dev/null || echo 0) + 1))
+  echo "$count" > "$CAT_FAIL_COUNT"
+  if [ "$count" -eq "$CAT_FAIL_STDIN" ]; then
+    echo "cat: write error: No space left on device" >&2
+    exit 1
+  fi
+fi
+exec /bin/cat "$@"
