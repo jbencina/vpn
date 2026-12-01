@@ -75,7 +75,8 @@ the latest upstream release:
 PiHole + dnscrypt-proxy stack, and a WireGuard server with one client.
 
 Before the first run, log in with `az login` and make sure you have an SSH key at
-`~/.ssh/id_ed25519.pub`. Then:
+`~/.ssh/id_ed25519.pub`. The VM clones this repo from GitHub, so push the branch you are
+on first. Then:
 ```bash
 ./azure-up westus3            # client is named "phone"
 ./azure-up westus3 tablet     # or pick the first client's name
@@ -101,7 +102,7 @@ Optional environment overrides:
 | `SSH_PUBKEY` | `~/.ssh/id_ed25519.pub` | Public key installed on the VM |
 | `SSH_SOURCE` | your current public IPv4 | CIDR allowed to SSH in |
 | `ADMIN_USER` | `azureuser` | Admin user on the VM |
-| `VPN_REF` | `master` | Branch of this repo the VM deploys |
+| `VPN_REF` | the branch checked out locally | Branch of this repo the VM deploys; it must be pushed |
 | `REPO_URL` | this repo on GitHub | Repo the VM clones |
 | `IMAGE` | Ubuntu 24.04 LTS | VM image |
 

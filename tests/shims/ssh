@@ -4,6 +4,7 @@ echo "ssh $*" >> "${SHIM_LOG:-/dev/null}"
 case "$*" in
   *boot_id*) echo "boot-$(wc -l < "$SHIM_LOG" | tr -d ' ')" ;; # differs on every call, like a reboot
 esac
+[ -z "${SSH_STDERR:-}" ] || echo "$SSH_STDERR" >&2
 if [ -n "${SSH_FAIL_MATCH:-}" ]; then
   case "$*" in *"$SSH_FAIL_MATCH"*) exit 1 ;; esac
 fi

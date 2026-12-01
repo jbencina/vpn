@@ -12,7 +12,7 @@
 #   SSH_PUBKEY  public key to install        (~/.ssh/id_ed25519.pub)
 #   SSH_SOURCE  CIDR allowed to SSH in       (this machine's public IPv4)
 #   ADMIN_USER  admin user on the VM         (azureuser)
-#   VPN_REF     branch of this repo to deploy (master)
+#   VPN_REF     branch of this repo to deploy (the branch checked out here)
 #   REPO_URL    repo the VM clones           (https://github.com/jbencina/vpn.git)
 #   IMAGE       VM image                     (Ubuntu 24.04 LTS)
 set -euo pipefail
@@ -21,7 +21,7 @@ VM_SIZE="${VM_SIZE:-Standard_B2ats_v2}"
 SSH_PUBKEY="${SSH_PUBKEY:-$HOME/.ssh/id_ed25519.pub}"
 SSH_SOURCE="${SSH_SOURCE:-}"
 ADMIN_USER="${ADMIN_USER:-azureuser}"
-VPN_REF="${VPN_REF:-master}"
+VPN_REF="${VPN_REF:-}"
 REPO_URL="${REPO_URL:-https://github.com/jbencina/vpn.git}"
 IMAGE="${IMAGE:-Canonical:ubuntu-24_04-lts:server:latest}"
 SSH_WAIT_TRIES="${SSH_WAIT_TRIES:-60}"
@@ -31,6 +31,8 @@ TAG_VALUE="vpn-azure-up"
 TAG="managed-by=$TAG_VALUE"
 CLIENT_NAME_RE='^[a-zA-Z0-9][a-zA-Z0-9_-]{0,14}$'
 
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+
 die() { echo "error: $*" >&2; exit 1; }
 
 usage() {
@@ -38,9 +40,28 @@ usage() {
   exit 1
 }
 
-# Checks that must pass before anything is created. Sets SSH_SOURCE and GROUP_EXISTS.
+# The VM clones the repo from REPO_URL, so the branch must be pushed there.
+# Default to the branch checked out here; fall back to master.
+resolve_ref() {
+  local remote_sha local_sha
+  if [ -z "$VPN_REF" ]; then
+    VPN_REF=$(git -C "$SCRIPT_DIR" rev-parse --abbrev-ref HEAD 2>/dev/null) || VPN_REF=""
+    if [ -z "$VPN_REF" ] || [ "$VPN_REF" = HEAD ]; then
+      VPN_REF=master
+    fi
+  fi
+  remote_sha=$(git ls-remote --heads "$REPO_URL" "refs/heads/$VPN_REF" 2>/dev/null | cut -f1) || remote_sha=""
+  [ -n "$remote_sha" ] ||
+    die "branch '$VPN_REF' was not found at $REPO_URL; push it (git push -u origin $VPN_REF) or set VPN_REF=<branch>"
+  local_sha=$(git -C "$SCRIPT_DIR" rev-parse "refs/heads/$VPN_REF" 2>/dev/null) || local_sha=""
+  if [ -n "$local_sha" ] && [ "$local_sha" != "$remote_sha" ]; then
+    echo "warning: your local '$VPN_REF' differs from the pushed one; the server gets the pushed version" >&2
+  fi
+}
+
+# Checks that must pass before anything is created. Sets SSH_SOURCE, VPN_REF and GROUP_EXISTS.
 preflight() {
-  local ip sku restrictions tag
+  local ip sku restrictions tag exists
 
   [[ "$region" =~ ^[a-z0-9]+$ ]] ||
     die "invalid region '$region': use the short Azure name, e.g. westus3"
@@ -56,14 +77,18 @@ preflight() {
     SSH_SOURCE="$ip/32"
   fi
 
+  resolve_ref
+
   subscription=$(az account show --query name -o tsv 2>/dev/null) ||
     die "not logged in to Azure; run: az login"
   echo "Subscription: $subscription"
   echo "Region:       $region ($VM_SIZE)"
   echo "SSH allowed:  $SSH_SOURCE"
+  echo "Deploying:    $VPN_REF"
 
   # One line per matching size: "<name>,<reasons it is blocked in this region>".
-  sku=$(az vm list-skus --location "$region" --size "$VM_SIZE" --resource-type virtualMachines \
+  # --all includes sizes this subscription may not use, so those are reported as restricted.
+  sku=$(az vm list-skus --location "$region" --size "$VM_SIZE" --all --resource-type virtualMachines \
     --query "[?name=='$VM_SIZE'].join(',', [name, join('+', restrictions[?type=='Location'].reasonCode)])" \
     -o tsv) || die "could not look up VM sizes in '$region'"
   sku="${sku%%$'\n'*}"
@@ -73,26 +98,33 @@ preflight() {
   [ -z "$restrictions" ] ||
     die "$VM_SIZE is restricted in '$region' for this subscription: $restrictions"
 
-  GROUP_EXISTS=$(az group exists -n "$RG")
-  if [ "$GROUP_EXISTS" = true ]; then
-    tag=$(az group show -n "$RG" --query 'tags."managed-by"' -o tsv)
-    [ "$tag" = "$TAG_VALUE" ] ||
-      die "resource group '$RG' exists and was not created by azure-up; refusing to touch it"
-  fi
+  # Pin the output format and accept any capitalisation: an answer misread as
+  # "no such group" would skip the ownership check below.
+  exists=$(az group exists -n "$RG" -o tsv | tr '[:upper:]' '[:lower:]')
+  case "$exists" in
+    true)
+      GROUP_EXISTS=true
+      tag=$(az group show -n "$RG" --query 'tags."managed-by"' -o tsv)
+      [ "$tag" = "$TAG_VALUE" ] ||
+        die "resource group '$RG' exists and was not created by azure-up; refusing to touch it"
+      ;;
+    false) GROUP_EXISTS=false ;;
+    *) die "could not tell whether resource group '$RG' exists (az answered '$exists')" ;;
+  esac
 }
 
 ssh_vm() { ssh "${SSH_OPTS[@]}" "$ADMIN_USER@$ip" "$@"; }
 
 wait_for_ssh() {
-  local i=0
+  local i=0 err=""
   while [ "$i" -lt "$SSH_WAIT_TRIES" ]; do
-    if ssh_vm -o BatchMode=yes true 2>/dev/null; then
+    if err=$(ssh_vm -o BatchMode=yes true 2>&1 >/dev/null); then
       return 0
     fi
     i=$((i + 1))
     sleep "$SSH_WAIT_SLEEP"
   done
-  die "SSH to $ip did not come up; check that your SSH key is loaded (ssh-add -l) and that $SSH_SOURCE is your current address"
+  die "SSH to $ip did not come up; check that your SSH key is loaded (ssh-add -l) and that $SSH_SOURCE is your current address. Last ssh error: ${err:-none}"
 }
 
 # Reboot, then wait until the VM answers with a new boot ID.
@@ -211,7 +243,7 @@ NSG="vpn-$region-nsg"
 SSH_OPTS=(-o StrictHostKeyChecking=accept-new -o ConnectTimeout=5 -o ServerAliveInterval=30)
 # Use the private key that matches SSH_PUBKEY when it sits next to it.
 if [ "${SSH_PUBKEY%.pub}" != "$SSH_PUBKEY" ] && [ -r "${SSH_PUBKEY%.pub}" ]; then
-  SSH_OPTS+=(-i "${SSH_PUBKEY%.pub}")
+  SSH_OPTS+=(-i "${SSH_PUBKEY%.pub}" -o IdentitiesOnly=yes)
 fi
 
 preflight

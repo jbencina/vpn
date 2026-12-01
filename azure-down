@@ -18,8 +18,13 @@ region="$1"
 RG="vpn-$region"
 VM="vpn-$region"
 
-exists=$(az group exists -n "$RG") || die "could not query Azure; run: az login"
-[ "$exists" = true ] || die "no resource group '$RG'"
+exists=$(az group exists -n "$RG" -o tsv | tr '[:upper:]' '[:lower:]') ||
+  die "could not query Azure; run: az login"
+case "$exists" in
+  true) ;;
+  false) die "no resource group '$RG'" ;;
+  *) die "could not tell whether resource group '$RG' exists (az answered '$exists')" ;;
+esac
 
 tag=$(az group show -n "$RG" --query 'tags."managed-by"' -o tsv)
 [ "$tag" = "$TAG_VALUE" ] ||

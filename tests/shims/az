@@ -9,7 +9,9 @@ case "${1:-} ${2:-}" in
   "vm list-skus")
     out="${AZ_SKU_OUT-Standard_B2ats_v2,}"
     [ -z "$out" ] || printf '%s\n' "$out" ;;
-  "group exists") echo "${AZ_GROUP_EXISTS:-false}" ;;
+  "group exists")
+    out="${AZ_GROUP_EXISTS-false}"
+    [ -z "$out" ] || printf '%s\n' "$out" ;;
   "group show")
     out="${AZ_GROUP_TAG-vpn-azure-up}"
     [ -z "$out" ] || printf '%s\n' "$out" ;;

@@ -43,12 +43,23 @@ apt_get() {
     apt-get -o DPkg::Lock::Timeout=300 "$@"
 }
 
+# On a freshly booted VM the system's own package refresh can hold the lock.
+apt_update() {
+  local i=0
+  until apt_get update -q; do
+    i=$((i + 1))
+    [ "$i" -lt 30 ] || die "apt-get update kept failing"
+    echo "apt is busy; retrying in 10 seconds"
+    sleep 10
+  done
+}
+
 # Write stdin to a root-only file.
 write_root_file() { sudo sh -c 'umask 077; cat > "$1"' sh "$1"; }
 
 install_packages() {
   step "Installing packages"
-  apt_get update -q
+  apt_update
   apt_get install -y -q ca-certificates curl git iptables wireguard-tools qrencode dnsutils
 }
 
@@ -92,7 +103,7 @@ install_docker() {
     # shellcheck disable=SC1091
     echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo "${UBUNTU_CODENAME:-$VERSION_CODENAME}") stable" |
       sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
-    apt_get update -q
+    apt_update
     apt_get install -y -q docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
   fi
   sudo systemctl enable --now docker
@@ -156,7 +167,7 @@ run_checks() {
   wireguard_up() { systemctl is-active --quiet wg-quick@wg0 && sudo wg show wg0; }
   forwarding_on() { [ "$(sysctl -n net.ipv4.ip_forward)" = 1 ]; }
   forward_rule() { sudo iptables -S FORWARD | grep -qE -- '-i wg0 .*-j ACCEPT'; }
-  nat_rule() { sudo iptables -t nat -S POSTROUTING | grep -qE -- "-s ${WG_NET//./\\.}\\.0/24 .*-j MASQUERADE"; }
+  nat_rule() { sudo iptables -t nat -S POSTROUTING | grep -F -- "-s $WG_NET.0/24 " | grep -qF -- "-j MASQUERADE"; }
   tunnel_dns() { dig +short +time=3 +tries=2 "@$WG_NET.1" example.com | grep -qE '^[0-9]+\.'; }
 
   check "Docker is running" systemctl is-active --quiet docker
