@@ -4,7 +4,7 @@
 
 **Goal:** One command, `./azure-up <region>`, stands up a new WireGuard + Pi-hole + dnscrypt-proxy server in any Azure region and prints a QR code for a phone.
 
-**Architecture:** Two laptop-side bash scripts wrap the Azure CLI: `azure-up` creates a dedicated resource group, firewall and VM, then drives the box over SSH; `azure-down` deletes that one resource group. Two host-side scripts do the on-box work: `setup-host` installs Docker, the existing compose stack and a plain `wg-quick` WireGuard server; `vpn-client` adds clients and shows their QR codes. No PiVPN.
+**Architecture:** Two laptop-side bash scripts wrap the Azure CLI: `azure-up` creates a dedicated resource group, firewall and VM, then drives the box over SSH; `azure-down` deletes that one resource group. Two host-side scripts do the on-box work: `setup-host` installs Docker, the existing compose stack and a plain `wg-quick` WireGuard server; `vpn-client` adds, removes and lists clients and shows their QR codes. No PiVPN.
 
 **Tech Stack:** bash, Azure CLI (`az`), OpenSSH, Ubuntu 24.04, Docker Engine + compose plugin, `wireguard-tools`, `qrencode`.
 
@@ -35,7 +35,7 @@
 - The VM gets the repo by `git clone` of `https://github.com/jbencina/vpn.git` at `VPN_REF` (default `master`). The repo is assumed public, as the readme's clone line implies.
 - Each new server gets fresh WireGuard keys and a fresh Pi-hole. Nothing is copied from an existing server.
 
-**Non-goals:** migrating keys or Pi-hole settings from another server; DNS names for the endpoint; client revocation (edit `wg0.conf` by hand); IPv6 inside the tunnel; changes to `docker-compose.yaml`.
+**Non-goals:** migrating keys or Pi-hole settings from another server; DNS names for the endpoint; IPv6 inside the tunnel; changes to `docker-compose.yaml`.
 
 ## Global Constraints
 
@@ -60,7 +60,7 @@
 
 | File | Runs on | Responsibility |
 |---|---|---|
-| `vpn-client` (create) | VM (tested on laptop) | Add a WireGuard client, show its QR code, list clients |
+| `vpn-client` (create) | VM (tested on laptop) | Add or remove a WireGuard client, show its QR code, list clients |
 | `setup-host` (create) | VM | Turn a fresh Ubuntu 24.04 box into the VPN server; `--verify` health check |
 | `azure-up` (create) | laptop | Create Azure resources, run `setup-host`, reboot, verify, print QR |
 | `azure-down` (create) | laptop | Delete one tool-created resource group after confirmation |
@@ -80,6 +80,7 @@
   - `vpn-client add <name>` — creates `$WG_DIR/clients/<name>.conf` (mode 600), appends a peer to `$WG_DIR/wg0.conf`, then runs `wg syncconf wg0 <(wg-quick strip wg0)` unless `VPN_CLIENT_NO_RELOAD=1`.
   - `vpn-client qr <name>` — runs `qrencode -t ansiutf8 < $WG_DIR/clients/<name>.conf`.
   - `vpn-client list` — one line per client: `<name> <ip>`.
+  - `vpn-client remove <name>` — deletes that client's peer block from `$WG_DIR/wg0.conf` (the `# client: <name>` line through its `AllowedIPs` line, plus the blank line before it), deletes `$WG_DIR/clients/<name>.conf`, then reloads exactly as `add` does. The removed client can no longer connect once the reload runs.
   - `WG_DIR` defaults to `/etc/wireguard`. Reads `$WG_DIR/wg0.conf` (`Address`, `ListenPort`), `$WG_DIR/server.pub`, `$WG_DIR/endpoint` (one line: IP or hostname). Task 2 writes those three files.
   - Client name rule, reused by Task 3: `^[a-zA-Z0-9][a-zA-Z0-9_-]{0,14}$`.
   - Peer block appended to `wg0.conf`, exactly:
@@ -134,6 +135,19 @@ test_qr                    add phone; qr phone -> $SHIM_LOG contains "qrencode -
 test_qr_unknown            qr nobody -> exits 1, stderr contains "no such client"
 test_list                  add phone; add laptop -> output is exactly
                            "phone 10.15.20.2\nlaptop 10.15.20.3"
+test_remove                add phone; add laptop; remove phone -> exits 0; clients/phone.conf
+                           is gone; wg0.conf has no "# client: phone" and no
+                           "AllowedIPs = 10.15.20.2/32"; the laptop block and the
+                           [Interface] section are byte-identical to before the removal;
+                           list prints exactly "laptop 10.15.20.3"
+test_remove_similar_name   add phone; add phone2; remove phone -> "# client: phone2" and
+                           clients/phone2.conf remain
+test_remove_unknown        remove nobody -> exits 1, stderr contains "no such client",
+                           wg0.conf unchanged
+test_remove_then_add       add phone; add laptop; remove phone; add tablet -> tablet gets
+                           10.15.20.2
+test_remove_reloads        without VPN_CLIENT_NO_RELOAD -> $SHIM_LOG contains "syncconf wg0"
+                           after the remove
 test_syntax                bash -n succeeds for every script that exists among
                            vpn-client setup-host azure-up azure-down; if shellcheck is on
                            PATH, it also passes for each
@@ -146,7 +160,7 @@ Expected: every `vpn-client` test reports `FAIL` (script missing); exit status 1
 
 - [ ] **Step 4: Implement `vpn-client`**
 
-Derive `<prefix>` from the first three octets of the `Address` line and the port from `ListenPort`. Pick the lowest `n` in 2–254 for which `AllowedIPs = <prefix>.<n>/32` is absent from `wg0.conf`. Validate the name and check for a duplicate before generating keys or writing anything. Create `clients/` with mode 700 and write files under `umask 077`.
+Derive `<prefix>` from the first three octets of the `Address` line and the port from `ListenPort`. Pick the lowest `n` in 2–254 for which `AllowedIPs = <prefix>.<n>/32` is absent from `wg0.conf`. Validate the name and check for a duplicate before generating keys or writing anything. Create `clients/` with mode 700 and write files under `umask 077`. For `remove`, match the marker line exactly (`# client: <name>` and nothing after it) so `phone` never matches `phone2`, and rewrite `wg0.conf` through a temp file in `$WG_DIR` moved into place, keeping mode 600.
 
 - [ ] **Step 5: Run the tests and confirm they pass**
 
@@ -288,6 +302,7 @@ git commit -m "Add azure-up preflight checks and resource group guard"
      Pi-hole admin: http://10.15.20.1:8080/admin   (through the tunnel)
      Admin password: ssh azureuser@<ip> "sudo docker logs pihole 2>&1 | grep -i password"
      More clients:  ssh azureuser@<ip> "sudo ~/vpn/vpn-client add <name> && sudo ~/vpn/vpn-client qr <name>"
+     Remove client: ssh azureuser@<ip> "sudo ~/vpn/vpn-client remove <name>"
      Tear down:     ./azure-down <region>
    ```
 
@@ -486,7 +501,7 @@ git commit -m "Add setup-host for Docker stack and WireGuard server setup"
 
 - [ ] **Step 1: Add an "Azure quick start" section to `readme.md`, above "WireGuard VPN"**
 
-Cover, in this order: prerequisites (`az login` done, an SSH key at `~/.ssh/id_ed25519.pub`); `./azure-up <region> [client-name]` and what it creates (resource group `vpn-<region>`, the two firewall rules); the environment overrides from Task 2; adding another client with `vpn-client`; reaching the Pi-hole admin page through the tunnel; `./azure-down <region>`; and one sentence stating that the scripts only ever act on resource groups they created and tagged. In the existing "WireGuard VPN" section, add one line saying PiVPN remains the manual route for non-Azure hosts.
+Cover, in this order: prerequisites (`az login` done, an SSH key at `~/.ssh/id_ed25519.pub`); `./azure-up <region> [client-name]` and what it creates (resource group `vpn-<region>`, the two firewall rules); the environment overrides from Task 2; adding, listing and removing clients with `vpn-client`; reaching the Pi-hole admin page through the tunnel; `./azure-down <region>`; and one sentence stating that the scripts only ever act on resource groups they created and tagged. In the existing "WireGuard VPN" section, add one line saying PiVPN remains the manual route for non-Azure hosts.
 
 - [ ] **Step 2: Run the full suite**
 
