@@ -227,7 +227,7 @@ VPN is up in $region.
   Endpoint:       $ip:51820
   SSH:            ssh $ADMIN_USER@$ip   (allowed from $SSH_SOURCE; from elsewhere, connect the VPN and use 10.15.20.1)
   Pi-hole admin:  http://10.15.20.1:8080/admin   (through the tunnel)
-  Admin password: ssh $ADMIN_USER@$ip "sudo docker logs pihole 2>&1 | grep -i password"
+  Admin password: ssh -t $ADMIN_USER@$ip "sudo docker exec -it pihole pihole setpassword"   (sets a new one)
   More clients:   ssh $ADMIN_USER@$ip "sudo ~/vpn/vpn-client add <name> && sudo ~/vpn/vpn-client qr <name>"
   Remove client:  ssh $ADMIN_USER@$ip "sudo ~/vpn/vpn-client remove <name>"
   Tear down:      ./azure-down $region

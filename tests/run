@@ -382,6 +382,14 @@ test_up_only_own_group() {
   assert_eq "" "$bad" "az calls naming another resource group"
   [ "$(count_lines ' -g vpn-westus3 ')" -ge 4 ] || { OK=0; echo "    expected calls naming vpn-westus3"; }
 }
+# The first-start password is only in the logs of the first pihole container, which
+# is replaced whenever its config changes, so the summary must not point there.
+test_up_summary_password_hint() {
+  local out
+  out=$(up westus3 2>&1)
+  assert_contains "$out" 'ssh -t azureuser@203.0.113.7 "sudo docker exec -it pihole pihole setpassword"' "summary"
+  assert_not_contains "$out" "docker logs pihole" "summary"
+}
 test_up_resume() {
   local rc=0
   AZ_GROUP_EXISTS=true AZ_VM_EXISTS=1 up westus3 >/dev/null 2>&1 || rc=$?
