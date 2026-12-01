@@ -1,0 +1,95 @@
+#!/bin/bash
+# Stand up a new VPN server (WireGuard + Pi-hole + dnscrypt-proxy) in an Azure region.
+#
+#   ./azure-up <region> [client-name]      e.g. ./azure-up westus3 phone
+#
+# Everything is created in its own resource group, vpn-<region>, tagged as made
+# by this script. Existing resources are never stopped, changed or deleted.
+# Running it again for the same region resumes where a previous run stopped.
+#
+# Optional environment overrides:
+#   VM_SIZE     VM size                      (Standard_B2ats_v2)
+#   SSH_PUBKEY  public key to install        (~/.ssh/id_ed25519.pub)
+#   SSH_SOURCE  CIDR allowed to SSH in       (this machine's public IPv4)
+#   ADMIN_USER  admin user on the VM         (azureuser)
+#   VPN_REF     branch of this repo to deploy (master)
+#   REPO_URL    repo the VM clones           (https://github.com/jbencina/vpn.git)
+#   IMAGE       VM image                     (Ubuntu 24.04 LTS)
+set -euo pipefail
+
+VM_SIZE="${VM_SIZE:-Standard_B2ats_v2}"
+SSH_PUBKEY="${SSH_PUBKEY:-$HOME/.ssh/id_ed25519.pub}"
+SSH_SOURCE="${SSH_SOURCE:-}"
+ADMIN_USER="${ADMIN_USER:-azureuser}"
+VPN_REF="${VPN_REF:-master}"
+REPO_URL="${REPO_URL:-https://github.com/jbencina/vpn.git}"
+IMAGE="${IMAGE:-Canonical:ubuntu-24_04-lts:server:latest}"
+REBOOT_WAIT="${REBOOT_WAIT:-20}"
+SSH_WAIT_TRIES="${SSH_WAIT_TRIES:-60}"
+SSH_WAIT_SLEEP="${SSH_WAIT_SLEEP:-5}"
+
+TAG_VALUE="vpn-azure-up"
+TAG="managed-by=$TAG_VALUE"
+CLIENT_NAME_RE='^[a-zA-Z0-9][a-zA-Z0-9_-]{0,14}$'
+
+die() { echo "error: $*" >&2; exit 1; }
+
+usage() {
+  echo "usage: azure-up <region> [client-name]" >&2
+  exit 1
+}
+
+# Checks that must pass before anything is created. Sets SSH_SOURCE and GROUP_EXISTS.
+preflight() {
+  local ip sku restrictions tag
+
+  [[ "$region" =~ ^[a-z0-9]+$ ]] ||
+    die "invalid region '$region': use the short Azure name, e.g. westus3"
+  [[ "$client" =~ $CLIENT_NAME_RE ]] ||
+    die "invalid client name '$client': use letters, digits, _ and -, at most 15 characters, starting with a letter or digit"
+  [ -r "$SSH_PUBKEY" ] ||
+    die "SSH public key not found at $SSH_PUBKEY; set SSH_PUBKEY=<path>"
+
+  if [ -z "$SSH_SOURCE" ]; then
+    ip=$(curl -4 -fsS --max-time 10 https://api.ipify.org) || ip=""
+    [[ "$ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] ||
+      die "could not detect your public IPv4; set SSH_SOURCE=<cidr>"
+    SSH_SOURCE="$ip/32"
+  fi
+
+  subscription=$(az account show --query name -o tsv 2>/dev/null) ||
+    die "not logged in to Azure; run: az login"
+  echo "Subscription: $subscription"
+  echo "Region:       $region ($VM_SIZE)"
+  echo "SSH allowed:  $SSH_SOURCE"
+
+  # One line per matching size: "<name>,<reasons it is blocked in this region>".
+  sku=$(az vm list-skus --location "$region" --size "$VM_SIZE" --resource-type virtualMachines \
+    --query "[?name=='$VM_SIZE'].join(',', [name, join('+', restrictions[?type=='Location'].reasonCode)])" \
+    -o tsv) || die "could not look up VM sizes in '$region'"
+  sku="${sku%%$'\n'*}"
+  [ -n "$sku" ] ||
+    die "$VM_SIZE is not offered in '$region' (or the region name is wrong)"
+  restrictions="${sku#*,}"
+  [ -z "$restrictions" ] ||
+    die "$VM_SIZE is restricted in '$region' for this subscription: $restrictions"
+
+  GROUP_EXISTS=$(az group exists -n "$RG")
+  if [ "$GROUP_EXISTS" = true ]; then
+    tag=$(az group show -n "$RG" --query 'tags."managed-by"' -o tsv)
+    [ "$tag" = "$TAG_VALUE" ] ||
+      die "resource group '$RG' exists and was not created by azure-up; refusing to touch it"
+  fi
+}
+
+provision() { :; }
+
+[ $# -ge 1 ] && [ $# -le 2 ] || usage
+region="$1"
+client="${2:-phone}"
+RG="vpn-$region"
+VM="vpn-$region"
+NSG="vpn-$region-nsg"
+
+preflight
+provision

@@ -178,6 +178,87 @@ test_remove_reloads() {
   assert_contains "$(cat "$SHIM_LOG" 2>/dev/null)" "syncconf wg0" "shim log after remove"
 }
 
+# ------------------------------------------------------------------ azure-up
+up() {
+  [ -e "$TEST_TMP/id.pub" ] || echo "ssh-ed25519 AAAATESTKEY test" > "$TEST_TMP/id.pub"
+  SSH_PUBKEY="${SSH_PUBKEY:-$TEST_TMP/id.pub}" REBOOT_WAIT=0 SSH_WAIT_TRIES=2 SSH_WAIT_SLEEP=0 \
+    "$ROOT/azure-up" "$@"
+}
+shim_log() { cat "$SHIM_LOG" 2>/dev/null; }
+az_mutations() { grep -E '^az (group create|group delete|network|vm create)' "$SHIM_LOG" 2>/dev/null; }
+# run_up <expected-status> <stderr-needle> args... ; env for the run comes from the caller
+expect_up_fails() { # needle args...
+  local needle="$1"; shift
+  local err rc=0
+  err=$(up "$@" 2>&1 >/dev/null) || rc=$?
+  assert_eq 1 "$rc" "exit status of azure-up $*"
+  [ -z "$needle" ] || assert_contains "$err" "$needle" "stderr"
+}
+
+test_up_usage() {
+  expect_up_fails "usage: azure-up"
+  assert_eq "" "$(shim_log)" "shim log"
+}
+test_up_bad_region() {
+  expect_up_fails "" "West US"
+  expect_up_fails "" "west-us;rm"
+  assert_eq "" "$(shim_log)" "shim log"
+}
+test_up_bad_client() {
+  local n
+  for n in "${BAD_NAMES[@]}"; do
+    [ -n "$n" ] || continue
+    expect_up_fails "invalid client name" westus3 "$n"
+  done
+  assert_eq "" "$(shim_log)" "shim log"
+}
+test_up_missing_pubkey() {
+  SSH_PUBKEY=/nonexistent/key.pub expect_up_fails "SSH public key" westus3
+  assert_eq "" "$(shim_log)" "shim log"
+}
+test_up_ip_detect_fails() {
+  CURL_RC=7 CURL_OUT="" expect_up_fails "set SSH_SOURCE" westus3
+  assert_not_contains "$(shim_log)" "az " "shim log"
+}
+test_up_ip_detect_garbage() {
+  CURL_OUT="<html>" expect_up_fails "set SSH_SOURCE" westus3
+  CURL_OUT="2001:db8::1" expect_up_fails "set SSH_SOURCE" westus3
+  assert_not_contains "$(shim_log)" "az " "shim log"
+}
+test_up_ssh_source_given() {
+  SSH_SOURCE=10.0.0.0/8 up westus3 >/dev/null 2>&1
+  local rule; rule=$(grep '^az network nsg rule create.* -n ssh ' "$SHIM_LOG")
+  assert_contains "$rule" "--source-address-prefixes 10.0.0.0/8" "ssh rule"
+  assert_not_contains "$(shim_log)" "curl " "shim log"
+}
+test_up_not_logged_in() {
+  AZ_LOGGED_IN=0 expect_up_fails "az login" westus3
+  assert_eq "" "$(az_mutations)" "mutating az calls"
+}
+test_up_sku_absent() {
+  AZ_SKU_OUT="" expect_up_fails "not offered" westus3
+  assert_eq "" "$(az_mutations)" "mutating az calls"
+}
+test_up_sku_restricted() {
+  AZ_SKU_OUT="Standard_B2ats_v2,NotAvailableForSubscription" expect_up_fails "restricted" westus3
+  assert_eq "" "$(az_mutations)" "mutating az calls"
+}
+test_up_foreign_group() {
+  AZ_GROUP_EXISTS=true AZ_GROUP_TAG="" expect_up_fails "refusing to touch it" westus3
+  AZ_GROUP_EXISTS=true AZ_GROUP_TAG="someone-else" expect_up_fails "refusing to touch it" westus3
+  assert_eq "" "$(az_mutations)" "mutating az calls"
+}
+test_up_preflight_passes() {
+  local out rc=0
+  out=$(up westus3 2>&1) || rc=$?
+  assert_eq 0 "$rc" "exit status"
+  assert_contains "$out" "Subscription: Test Subscription" "output"
+  local log; log=$(shim_log)
+  assert_contains "$log" "az account show" "shim log"
+  assert_contains "$log" "az vm list-skus --location westus3 --size Standard_B2ats_v2" "shim log"
+  assert_contains "$log" "az group exists -n vpn-westus3" "shim log"
+}
+
 # -------------------------------------------------------------------- syntax
 test_syntax() {
   local f out
