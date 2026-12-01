@@ -1,16 +1,24 @@
-# PiHole + DNS over HTTPS
+# WireGuard VPN + PiHole + DNS over HTTPS
 
 ## Overview
-This sets up PiHole for DNS-level ad/tracker blocking with encrypted upstream DNS via
-DNS over HTTPS (DoH) using dnscrypt-proxy. Two containers run via Docker Compose:
+A self-hosted VPN server that blocks ads and trackers and encrypts its DNS lookups. It
+has three parts:
 
-1. **dnscrypt-proxy** - Built from source, forwards DNS queries to Cloudflare over HTTPS
-2. **PiHole** - Intercepts spam, trackers, and malicious domains
+1. **WireGuard** - Runs on the host and carries client traffic
+2. **PiHole** - Container that intercepts spam, trackers, and malicious domains
+3. **dnscrypt-proxy** - Container built from source that forwards DNS queries to
+   Cloudflare over HTTPS (DoH)
 
-To run it as a VPN server on Azure, one command does everything: see
-[Azure quick start](#azure-quick-start).
+There are three ways to run it:
+- **On Azure**: one command builds everything. See [Azure quick start](#azure-quick-start).
+- **On your own Ubuntu 24.04 host**: one script installs everything. See
+  [Your own host](#your-own-host).
+- **DNS only, without the VPN** (for example as a home network's DNS server): follow the
+  manual steps in [Requirements](#requirements) through [Setup](#setup).
 
 ## Requirements
+These manual steps are for the DNS-only install. `azure-up` and `setup-host` do them for
+you.
 - Docker and Docker Compose
 - Port 53 available on the host (see below)
 
@@ -124,18 +132,22 @@ sudo docker exec -it pihole pihole setpassword    # set the admin password
 The VPN carries IPv4 only. IPv6 is blocked so it cannot leak around the VPN.
 
 ### Tests
-`./tests/run` uses fake `az` and `ssh` commands and never contacts Azure or a server.
+`./tests/run` replaces every outside command (`az`, `ssh`, `git`, `curl`, `wg` and the
+rest) with a fake from `tests/shims`, so it never contacts Azure or a server.
 
-## WireGuard VPN
-`azure-up` sets up WireGuard for you. On your own Ubuntu 24.04 host, run
-`./setup-host --endpoint <public-ip>` from a clone of this repo. It does not set up a
-firewall, so see [Networking](#networking) first.
-
-Or install [PiVPN](https://pivpn.io) and set its DNS to the VPN host's tunnel address
-(e.g. `10.15.20.1`) so client traffic goes through PiHole:
+## Your own host
+On an Ubuntu 24.04 host with a public address, run this from a clone of this repo, as a
+normal user who can sudo:
 ```bash
-curl -L https://install.pivpn.io | bash
+./setup-host --endpoint <public-ip-or-hostname>
 ```
+It installs Docker, starts PiHole and dnscrypt-proxy, and sets up WireGuard with a first
+client named `phone` (add `--client <name>` to choose another name). Show that client's
+QR code with `sudo ./vpn-client qr phone`. The commands under
+[On the server](#on-the-server) work here too, from wherever you cloned the repo.
+
+It does not set up a firewall, so see [Networking](#networking) first. Allow UDP 51820
+in for WireGuard.
 
 ## Verify DoH
 Visit https://1.1.1.1/help to confirm DNS over HTTPS is working.
