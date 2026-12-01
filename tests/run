@@ -1,0 +1,581 @@
+#!/bin/bash
+# Test runner. Usage: tests/run [name-filter]
+# Nothing here touches Azure or a real server: tests/shims is first on PATH and
+# provides fakes for az, ssh, git, curl, cat, flock, wg, wg-quick, qrencode and ssh-keygen.
+set -u
+cd "$(dirname "$0")/.." || exit 1
+ROOT=$PWD
+export PATH="$ROOT/tests/shims:$PATH"
+FILTER="${1:-}"
+
+OK=1
+assert_eq() { # expected actual label
+  if [ "$1" != "$2" ]; then
+    OK=0
+    printf '    %s\n      expected: %s\n      actual:   %s\n' "$3" "$1" "$2"
+  fi
+}
+assert_contains() { # haystack needle label
+  case "$1" in
+    *"$2"*) ;;
+    *) OK=0; printf '    %s: missing "%s"\n' "$3" "$2" ;;
+  esac
+}
+assert_not_contains() { # haystack needle label
+  case "$1" in
+    *"$2"*) OK=0; printf '    %s: unexpected "%s"\n' "$3" "$2" ;;
+  esac
+}
+assert_fails() { # label cmd...
+  local label="$1"; shift
+  if "$@" >/dev/null 2>&1; then
+    OK=0
+    printf '    %s: expected a non-zero exit\n' "$label"
+  fi
+}
+mode_of() { ls -l "$1" | cut -c1-10; }
+
+# ---------------------------------------------------------------- vpn-client
+wg_fixture() {
+  mkdir -p "$WG_DIR"
+  printf '[Interface]\nAddress = 10.15.20.1/24\nListenPort = 51820\nPrivateKey = SERVERPRIV\n' > "$WG_DIR/wg0.conf"
+  echo SERVERPUB > "$WG_DIR/server.pub"
+  echo 203.0.113.7 > "$WG_DIR/endpoint"
+}
+seed_peer() { # n
+  printf '\n# client: seed%s\n[Peer]\nPublicKey = P%s\nPresharedKey = S%s\nAllowedIPs = 10.15.20.%s/32\n' "$1" "$1" "$1" "$1" >> "$WG_DIR/wg0.conf"
+}
+vc() { VPN_CLIENT_NO_RELOAD=1 "$ROOT/vpn-client" "$@"; }
+
+test_add_first_client() {
+  wg_fixture
+  vc add phone >/dev/null
+  local c; c=$(cat "$WG_DIR/clients/phone.conf" 2>&1)
+  assert_contains "$c" "Address = 10.15.20.2/32" "client conf"
+  assert_contains "$c" "DNS = 10.15.20.1" "client conf"
+  assert_contains "$c" "PublicKey = SERVERPUB" "client conf"
+  assert_contains "$c" "Endpoint = 203.0.113.7:51820" "client conf"
+  assert_contains "$c" "AllowedIPs = 0.0.0.0/0, ::/0" "client conf"
+  assert_contains "$c" "PersistentKeepalive = 25" "client conf"
+  local s; s=$(cat "$WG_DIR/wg0.conf")
+  assert_contains "$s" "# client: phone" "server conf"
+  assert_contains "$s" "AllowedIPs = 10.15.20.2/32" "server conf"
+  assert_eq "-rw-------" "$(mode_of "$WG_DIR/clients/phone.conf" 2>&1)" "client conf mode"
+}
+test_add_duplicate() {
+  wg_fixture
+  vc add phone >/dev/null
+  assert_contains "$(cat "$WG_DIR/wg0.conf")" "# client: phone" "wg0.conf after first add"
+  local before; before=$(cat "$WG_DIR/wg0.conf")
+  assert_fails "second add" vc add phone
+  assert_eq "$before" "$(cat "$WG_DIR/wg0.conf")" "wg0.conf after duplicate add"
+}
+BAD_NAMES=("" "-x" "a b" "a/b" "abcdefghijklmnop" "../x")
+test_add_bad_names() {
+  wg_fixture
+  local n
+  for n in "${BAD_NAMES[@]}"; do
+    assert_fails "add '$n'" vc add "$n"
+  done
+  assert_eq "" "$(ls -A "$WG_DIR/clients" 2>/dev/null)" "files under clients/"
+  assert_not_contains "$(cat "$WG_DIR/wg0.conf")" "[Peer]" "wg0.conf"
+  # A 15-character name is the longest allowed, so the rejections above are about the names.
+  vc add abcdefghijklmno >/dev/null 2>&1
+  assert_contains "$(cat "$WG_DIR/wg0.conf")" "# client: abcdefghijklmno" "wg0.conf after valid add"
+}
+test_add_subnet_full() {
+  wg_fixture
+  local n=2
+  while [ $n -le 254 ]; do seed_peer $n; n=$((n + 1)); done
+  local before err rc=0; before=$(cat "$WG_DIR/wg0.conf")
+  err=$(vc add late 2>&1 >/dev/null) || rc=$?
+  assert_eq 1 "$rc" "exit status"
+  assert_contains "$err" "no free address" "stderr"
+  assert_eq "$before" "$(cat "$WG_DIR/wg0.conf")" "wg0.conf when full"
+}
+# Every change must reach the running interface, not only the file.
+test_changes_are_applied_to_the_interface() {
+  wg_fixture
+  "$ROOT/vpn-client" add phone >/dev/null 2>&1 || must_succeed
+  assert_order "wg-quick strip $WG_DIR/wg0.conf" "syncconf wg0"
+  : > "$SHIM_LOG"
+  "$ROOT/vpn-client" remove phone >/dev/null 2>&1 || must_succeed
+  assert_contains "$(cat "$SHIM_LOG")" "syncconf wg0" "shim log after remove"
+}
+test_reload_refuses_unreadable_config() {
+  # If wg-quick cannot parse the config, applying its (empty) output would wipe every peer.
+  wg_fixture
+  local err rc=0
+  err=$(WG_QUICK_FAIL=1 "$ROOT/vpn-client" add phone 2>&1 >/dev/null) || rc=$?
+  assert_eq 1 "$rc" "exit status"
+  assert_not_contains "$(cat "$SHIM_LOG" 2>/dev/null)" "syncconf" "shim log"
+  assert_contains "$err" "not applied" "stderr"
+}
+test_qr() {
+  wg_fixture
+  vc add phone >/dev/null
+  vc qr phone
+  local log; log=$(cat "$SHIM_LOG" 2>/dev/null)
+  assert_contains "$log" "qrencode -t ansiutf8" "shim log"
+  assert_contains "$log" "$(grep '^PrivateKey' "$WG_DIR/clients/phone.conf" 2>/dev/null || echo MISSING-KEY)" "shim log"
+}
+test_qr_unknown() {
+  wg_fixture
+  local err rc=0
+  err=$(vc qr nobody 2>&1 >/dev/null) || rc=$?
+  assert_eq 1 "$rc" "exit status"
+  assert_contains "$err" "no such client" "stderr"
+}
+# The server keeps a client's private key only to show the QR code; forget deletes it
+# without disconnecting the client or freeing its name.
+test_forget() {
+  wg_fixture
+  vc add phone >/dev/null
+  local before err; before=$(cat "$WG_DIR/wg0.conf")
+  vc forget phone >/dev/null 2>&1 || must_succeed
+  assert_eq "" "$(ls -A "$WG_DIR/clients")" "files under clients/"
+  assert_eq "$before" "$(cat "$WG_DIR/wg0.conf")" "wg0.conf after forget"
+  assert_eq "phone 10.15.20.2" "$(vc list 2>&1)" "list output"
+  err=$(vc qr phone 2>&1 >/dev/null)
+  assert_contains "$err" "no longer on the server" "qr after forget"
+  assert_fails "adding the same name again" vc add phone
+  assert_fails "forgetting an unknown client" vc forget nobody
+  vc remove phone >/dev/null 2>&1 || must_succeed
+  assert_eq "" "$(vc list 2>&1)" "list output after remove"
+}
+test_list() {
+  wg_fixture
+  vc add phone >/dev/null; vc add laptop >/dev/null
+  assert_eq "$(printf 'phone 10.15.20.2\nlaptop 10.15.20.3')" "$(vc list 2>&1)" "list output"
+}
+test_remove() {
+  wg_fixture
+  vc add phone >/dev/null; vc add laptop >/dev/null
+  local laptop_before lines_before rc=0
+  laptop_before=$(sed -n '/^# client: laptop$/,$p' "$WG_DIR/wg0.conf")
+  lines_before=$(wc -l < "$WG_DIR/wg0.conf" | tr -d ' ')
+  vc remove phone >/dev/null 2>&1 || rc=$?
+  assert_eq 0 "$rc" "exit status"
+  [ -e "$WG_DIR/clients/phone.conf" ] && { OK=0; echo "    clients/phone.conf still exists"; }
+  local s; s=$(cat "$WG_DIR/wg0.conf")
+  assert_not_contains "$s" "# client: phone" "wg0.conf"
+  assert_not_contains "$s" "AllowedIPs = 10.15.20.2/32" "wg0.conf"
+  assert_eq "$(printf '[Interface]\nAddress = 10.15.20.1/24\nListenPort = 51820\nPrivateKey = SERVERPRIV')" "$(head -4 "$WG_DIR/wg0.conf")" "[Interface] section"
+  assert_eq "$laptop_before" "$(sed -n '/^# client: laptop$/,$p' "$WG_DIR/wg0.conf")" "laptop block"
+  assert_eq "$((lines_before - 6))" "$(wc -l < "$WG_DIR/wg0.conf" | tr -d ' ')" "line count"
+  assert_eq "-rw-------" "$(mode_of "$WG_DIR/wg0.conf")" "wg0.conf mode"
+  assert_eq "laptop 10.15.20.3" "$(vc list 2>&1)" "list output"
+}
+test_remove_similar_name() {
+  wg_fixture
+  vc add phone >/dev/null; vc add phone2 >/dev/null
+  vc remove phone >/dev/null 2>&1
+  assert_contains "$(cat "$WG_DIR/wg0.conf")" "# client: phone2" "wg0.conf"
+  [ -e "$WG_DIR/clients/phone2.conf" ] || { OK=0; echo "    clients/phone2.conf is gone"; }
+  assert_eq "phone2 10.15.20.3" "$(vc list 2>&1)" "list output"
+}
+test_remove_unknown() {
+  wg_fixture
+  vc add phone >/dev/null
+  local before err rc=0; before=$(cat "$WG_DIR/wg0.conf")
+  err=$(vc remove nobody 2>&1 >/dev/null) || rc=$?
+  assert_eq 1 "$rc" "exit status"
+  assert_contains "$err" "no such client" "stderr"
+  assert_eq "$before" "$(cat "$WG_DIR/wg0.conf")" "wg0.conf"
+}
+test_remove_then_add() {
+  wg_fixture
+  vc add phone >/dev/null; vc add laptop >/dev/null
+  vc remove phone >/dev/null 2>&1
+  vc add tablet >/dev/null
+  assert_contains "$(cat "$WG_DIR/clients/tablet.conf" 2>&1)" "Address = 10.15.20.2/32" "tablet conf"
+}
+test_remove_only_client() {
+  wg_fixture
+  local before; before=$(cat "$WG_DIR/wg0.conf")
+  vc add phone >/dev/null
+  vc remove phone >/dev/null 2>&1
+  assert_eq "$before" "$(cat "$WG_DIR/wg0.conf")" "wg0.conf after removing the only client"
+  assert_eq "" "$(vc list 2>&1)" "list output"
+}
+# A half-finished add must not leave a client file behind: setup-host and `add` both
+# treat an existing file as a finished client, and its QR code would not connect.
+test_add_failure_leaves_no_client_file() {
+  wg_fixture
+  local before; before=$(cat "$WG_DIR/wg0.conf")
+  # add copies stdin twice: first into the client file, then onto wg0.conf. Fail the second.
+  assert_fails "add when wg0.conf cannot be written" \
+    env CAT_FAIL_STDIN=2 CAT_FAIL_COUNT="$WG_DIR/cat-count" VPN_CLIENT_NO_RELOAD=1 "$ROOT/vpn-client" add phone
+  assert_eq "" "$(ls -A "$WG_DIR/clients" 2>/dev/null)" "files under clients/"
+  assert_eq "$before" "$(cat "$WG_DIR/wg0.conf")" "wg0.conf after the failed add"
+  vc add phone >/dev/null 2>&1
+  assert_contains "$(cat "$WG_DIR/clients/phone.conf" 2>&1)" "Address = 10.15.20.2/32" "client conf after retry"
+}
+# If the running interface cannot be updated, the saved config and the live one differ
+# (a removed client is still connected), so the error must say how to bring them in line.
+test_reload_failure_explains_recovery() {
+  wg_fixture
+  vc add phone >/dev/null
+  local err rc=0
+  err=$(WG_SYNC_FAIL=1 "$ROOT/vpn-client" remove phone 2>&1 >/dev/null) || rc=$?
+  assert_eq 1 "$rc" "exit status"
+  assert_contains "$err" "not applied" "stderr"
+  assert_contains "$err" "systemctl restart wg-quick@wg0" "stderr"
+}
+
+# ------------------------------------------------------------------ azure-up
+up() {
+  [ -e "$TEST_TMP/id.pub" ] || echo "ssh-ed25519 AAAATESTKEY test" > "$TEST_TMP/id.pub"
+  SSH_PUBKEY="${SSH_PUBKEY:-$TEST_TMP/id.pub}" SSH_WAIT_TRIES=2 SSH_WAIT_SLEEP=0 \
+    "$ROOT/azure-up" "$@"
+}
+shim_log() { cat "$SHIM_LOG" 2>/dev/null; }
+# For runs a test expects to work: without this, a crash after the asserted step still passes.
+must_succeed() { OK=0; echo "    the script exited non-zero"; }
+az_mutations() { grep -E '^az (group create|group delete|network|vm create)' "$SHIM_LOG" 2>/dev/null; }
+expect_up_fails() { # needle args...
+  local needle="$1"; shift
+  local err rc=0
+  err=$(up "$@" 2>&1 >/dev/null) || rc=$?
+  assert_eq 1 "$rc" "exit status of azure-up $*"
+  [ -z "$needle" ] || assert_contains "$err" "$needle" "stderr"
+}
+
+# Bad input is rejected before any outside command runs.
+test_up_rejects_bad_input() {
+  local n src
+  expect_up_fails "usage: azure-up"
+  expect_up_fails "invalid region" "West US"
+  expect_up_fails "invalid region" "west-us;rm"
+  for n in "${BAD_NAMES[@]}"; do
+    [ -n "$n" ] || continue
+    expect_up_fails "invalid client name" westus3 "$n"
+  done
+  SSH_PUBKEY=/nonexistent/key.pub expect_up_fails "SSH public key" westus3
+  for src in "203.0.113.7/32 198.51.100.4/32" office "203.0.113.7/33" "*"; do
+    SSH_SOURCE="$src" expect_up_fails "SSH_SOURCE" westus3
+  done
+  assert_eq "" "$(shim_log)" "shim log"
+}
+test_up_ip_detect_fails() {
+  CURL_RC=7 CURL_OUT="" expect_up_fails "set SSH_SOURCE" westus3
+  CURL_OUT="<html>" expect_up_fails "set SSH_SOURCE" westus3
+  CURL_OUT="2001:db8::1" expect_up_fails "set SSH_SOURCE" westus3
+  assert_not_contains "$(shim_log)" "az " "shim log"
+}
+test_up_ssh_source_given() {
+  SSH_SOURCE=10.0.0.0/8 up westus3 >/dev/null 2>&1 || must_succeed
+  local rule; rule=$(grep '^az network nsg rule create.* -n ssh ' "$SHIM_LOG")
+  assert_contains "$rule" "--source-address-prefixes 10.0.0.0/8" "ssh rule"
+  assert_not_contains "$(shim_log)" "curl " "shim log"
+}
+test_up_not_logged_in() {
+  AZ_LOGGED_IN=0 expect_up_fails "az login" westus3
+  assert_eq "" "$(az_mutations)" "mutating az calls"
+}
+test_up_vm_size_unavailable() {
+  AZ_SKU_OUT="" expect_up_fails "not offered" westus3
+  AZ_SKU_OUT="Standard_B2ats_v2,NotAvailableForSubscription" expect_up_fails "restricted" westus3
+  assert_eq "" "$(az_mutations)" "mutating az calls"
+  # Only the first line of the size lookup counts.
+  AZ_SKU_OUT="$(printf 'Standard_B2ats_v2,\nStandard_B2ats_v2,NotAvailableForSubscription')" up westus3 >/dev/null 2>&1 || must_succeed
+}
+# A group this script did not create is never touched. `az group exists` prints
+# true or True depending on the user's output format, and a misread answer must
+# not skip the ownership check.
+test_up_foreign_group() {
+  AZ_GROUP_EXISTS=true AZ_GROUP_TAG="" expect_up_fails "refusing to touch it" westus3
+  AZ_GROUP_EXISTS=True AZ_GROUP_TAG="someone-else" expect_up_fails "refusing to touch it" westus3
+  AZ_GROUP_EXISTS="Result" expect_up_fails "could not tell whether" westus3
+  AZ_GROUP_EXISTS="" expect_up_fails "could not tell whether" westus3
+  assert_eq "" "$(az_mutations)" "mutating az calls"
+  # Its own group, however the answer is capitalised, is resumed rather than recreated.
+  AZ_GROUP_EXISTS=True AZ_VM_EXISTS=1 up westus3 >/dev/null 2>&1 || must_succeed
+  assert_eq 0 "$(count_lines '^az (group create|vm create)')" "create calls"
+}
+
+test_up_default_ref_is_current_branch() {
+  local out
+  out=$(GIT_BRANCH=feature-x up westus3 2>&1)
+  assert_contains "$(shim_log)" "git clone --branch feature-x https://github.com/jbencina/vpn.git" "remote setup"
+  assert_contains "$(shim_log)" "git ls-remote --heads https://github.com/jbencina/vpn.git refs/heads/feature-x" "branch check"
+  assert_contains "$(shim_log)" "git -C ~/vpn checkout -B feature-x FETCH_HEAD" "resume path"
+  assert_contains "$out" "Deploying:    feature-x" "output"
+}
+test_up_detached_head_deploys_master() {
+  GIT_BRANCH=HEAD up westus3 >/dev/null 2>&1 || must_succeed
+  assert_contains "$(shim_log)" "git clone --branch master " "remote setup"
+}
+test_up_ref_not_pushed() {
+  GIT_BRANCH=feature-x GIT_REMOTE_MISSING=1 expect_up_fails "was not found at" westus3
+  assert_eq "" "$(az_mutations)" "mutating az calls"
+  assert_eq 0 "$(count_lines '^ssh ')" "ssh calls"
+}
+test_up_warns_when_local_differs() {
+  local out
+  out=$(GIT_LOCAL_SHA=aaa GIT_REMOTE_SHA=bbb up westus3 2>&1)
+  assert_contains "$out" "warning: your local 'master' differs from the pushed one" "output"
+  out=$(up westus3 2>&1)
+  assert_not_contains "$out" "warning:" "output when in sync"
+}
+
+# ------------------------------------------------- azure-up: provisioning
+AZ_UP_ALLOWED='^az (account show|vm list-skus|group exists|group show|group create|network nsg create|network nsg rule create|vm show|vm create)( |$)'
+assert_order() { # needles... must each appear in the shim log, in this order
+  local last=0 n needle
+  for needle in "$@"; do
+    n=$(grep -n -F -- "$needle" "$SHIM_LOG" | head -1 | cut -d: -f1)
+    if [ -z "$n" ]; then OK=0; printf '    shim log: missing "%s"\n' "$needle"; return; fi
+    if [ "$n" -lt "$last" ]; then OK=0; printf '    shim log: "%s" came too early\n' "$needle"; fi
+    last=$n
+  done
+}
+count_lines() { grep -c -E -- "$1" "$SHIM_LOG" 2>/dev/null || true; }
+
+test_up_fresh_run() {
+  local out rc=0
+  out=$(up westus3 2>&1) || rc=$?
+  assert_eq 0 "$rc" "exit status"
+  assert_order \
+    "az group create -n vpn-westus3 -l westus3" \
+    "az network nsg create" \
+    "--protocol Udp --source-address-prefixes * --destination-port-ranges 51820" \
+    "--protocol Tcp --source-address-prefixes 198.51.100.4/32 --destination-port-ranges 22" \
+    "az vm create" \
+    "setup-host --endpoint 203.0.113.7 --client phone" \
+    "systemctl reboot" \
+    "setup-host --verify" \
+    "vpn-client qr phone"
+  # Later runs and azure-down recognise the group by this tag.
+  assert_contains "$(grep '^az group create' "$SHIM_LOG")" "--tags managed-by=vpn-azure-up" "group create"
+  assert_contains "$out" "Endpoint:       203.0.113.7:51820" "summary"
+  assert_contains "$out" "./azure-down westus3" "summary"
+}
+# The only ports open to the internet are WireGuard and SSH, and the VM uses that
+# firewall (without --nsg, az would make its own with SSH open to everyone).
+test_up_firewall() {
+  up westus3 >/dev/null 2>&1 || must_succeed
+  assert_eq 2 "$(count_lines '^az network nsg rule create')" "number of firewall rules"
+  assert_eq "22 51820" "$(grep '^az network nsg rule create' "$SHIM_LOG" | sed 's/.*--destination-port-ranges \([^ ]*\).*/\1/' | sort -n | tr '\n' ' ' | sed 's/ $//')" "opened ports"
+  assert_contains "$(grep '^az network nsg rule create.* -n ssh ' "$SHIM_LOG")" "--source-address-prefixes 198.51.100.4/32" "ssh rule"
+  assert_contains "$(grep '^az vm create' "$SHIM_LOG")" "--nsg vpn-westus3-nsg" "vm create"
+}
+# Across a first run and a re-run: nothing destructive, and every call names this
+# script's own resource group.
+test_up_stays_inside_its_group() {
+  up westus3 >/dev/null 2>&1 || must_succeed
+  AZ_GROUP_EXISTS=true AZ_VM_EXISTS=1 up westus3 >/dev/null 2>&1 || must_succeed
+  [ "$(count_lines '^az ')" -gt 10 ] || { OK=0; echo "    expected az calls in the log"; }
+  assert_eq "" "$(grep '^az ' "$SHIM_LOG" | grep -v -E "$AZ_UP_ALLOWED")" "az calls outside the allowlist"
+  assert_eq "" "$(grep '^az ' "$SHIM_LOG" | grep -E 'delete|stop|deallocate|restart|update')" "forbidden az verbs"
+  assert_eq "" "$(grep -E '^az (network|vm (show|create)) ' "$SHIM_LOG" | grep -v -- ' -g vpn-westus3 ')" "network and vm calls without -g vpn-westus3"
+  assert_eq "" "$(grep -E '^az group ' "$SHIM_LOG" | grep -v -- ' -n vpn-westus3 ')" "group calls without -n vpn-westus3"
+}
+# A group left behind by a run that stopped before the VM was made.
+test_up_partial_resume() {
+  local rc=0
+  AZ_GROUP_EXISTS=true up westus3 >/dev/null 2>&1 || rc=$?
+  assert_eq 0 "$rc" "exit status"
+  assert_eq 0 "$(count_lines '^az group create')" "group create calls"
+  assert_eq 1 "$(count_lines '^az network nsg create')" "nsg create calls"
+  assert_eq 2 "$(count_lines '^az network nsg rule create')" "rule create calls"
+  assert_eq 1 "$(count_lines '^az vm create')" "vm create calls"
+  assert_eq 1 "$(count_lines '^ssh-keygen -R 203.0.113.7')" "known_hosts edits"
+}
+test_up_resume_uses_repo_url() {
+  local rc=0
+  AZ_GROUP_EXISTS=true AZ_VM_EXISTS=1 REPO_URL=https://example.invalid/fork.git VPN_REF=feature-x up westus3 >/dev/null 2>&1 || rc=$?
+  assert_eq 0 "$rc" "exit status"
+  assert_contains "$(shim_log)" "git -C ~/vpn fetch https://example.invalid/fork.git feature-x" "remote setup"
+}
+test_up_reboot_never_returns() {
+  SSH_BOOT_ID=same-boot expect_up_fails "did not come back after the reboot" westus3
+  assert_not_contains "$(shim_log)" "setup-host --verify" "shim log"
+  assert_not_contains "$(shim_log)" "vpn-client qr" "shim log"
+}
+test_up_resume() {
+  local rc=0
+  AZ_GROUP_EXISTS=true AZ_VM_EXISTS=1 up westus3 >/dev/null 2>&1 || rc=$?
+  assert_eq 0 "$rc" "exit status"
+  assert_eq 0 "$(count_lines '^az group create')" "group create calls"
+  assert_eq 0 "$(count_lines '^az network nsg create')" "nsg create calls"
+  assert_eq 0 "$(count_lines '^az vm create')" "vm create calls"
+  assert_eq 1 "$(count_lines '^az network nsg rule create')" "rule create calls"
+  assert_contains "$(grep '^az network nsg rule create' "$SHIM_LOG")" " -n ssh " "the re-applied rule"
+  assert_eq 0 "$(count_lines '^ssh-keygen')" "known_hosts edits"
+  assert_order "setup-host --endpoint 203.0.113.7 --client phone" "systemctl reboot" "setup-host --verify" "vpn-client qr phone"
+}
+# The client's key is deleted from the server only on an explicit yes.
+test_up_offers_to_forget_the_key() {
+  local out
+  out=$(up westus3 2>&1) || must_succeed
+  assert_not_contains "$(shim_log)" "vpn-client forget" "shim log with no answer"
+  assert_contains "$out" "Key kept" "output with no answer"
+  out=$(echo y | up westus3 2>&1) || must_succeed
+  assert_not_contains "$(shim_log)" "vpn-client forget" "shim log after 'y'"
+  out=$(echo yes | up westus3 2>&1) || must_succeed
+  assert_order "vpn-client qr phone" "vpn-client forget phone"
+}
+# On a re-run after the key was deleted there is no QR code to show, and that is not an error.
+test_up_rerun_after_key_forgotten() {
+  local out
+  out=$(AZ_GROUP_EXISTS=true AZ_VM_EXISTS=1 SSH_FAIL_MATCH="test -e" up westus3 2>&1) || must_succeed
+  assert_contains "$out" "its key is no longer on the server" "output"
+  assert_contains "$out" "VPN is up in westus3" "summary"
+  assert_not_contains "$(shim_log)" "vpn-client qr" "shim log"
+}
+test_up_vm_check_error() {
+  AZ_GROUP_EXISTS=true AZ_VM_SHOW_RC=1 expect_up_fails "could not check" westus3
+  assert_eq "" "$(az_mutations)" "mutating az calls"
+}
+test_up_custom_client() {
+  up westus3 tablet >/dev/null 2>&1 || must_succeed
+  assert_order "--client tablet" "vpn-client qr tablet"
+}
+test_up_no_public_ip() {
+  AZ_PUBLIC_IP="" expect_up_fails "public IP" westus3
+  assert_eq 0 "$(count_lines '^ssh ')" "ssh calls"
+}
+test_up_ssh_never_up() {
+  SSH_RC=255 SSH_STDERR="REMOTE HOST IDENTIFICATION HAS CHANGED" expect_up_fails "REMOTE HOST IDENTIFICATION HAS CHANGED" westus3
+  SSH_RC=255 expect_up_fails "did not come up" westus3
+  assert_not_contains "$(shim_log)" "setup-host" "shim log"
+}
+test_up_verify_fails() {
+  SSH_FAIL_MATCH="--verify" expect_up_fails "health check failed" westus3
+  assert_not_contains "$(shim_log)" "vpn-client qr" "shim log"
+}
+
+# ---------------------------------------------------------------- azure-down
+AZ_DOWN_ALLOWED='^az (account show|group exists|group show|resource list|vm show|group delete)( |$)'
+down() { "$ROOT/azure-down" "$@"; }
+
+test_down_confirmed() {
+  local out rc=0
+  out=$(echo vpn-westus3 | AZ_GROUP_EXISTS=true down westus3 2>&1) || rc=$?
+  assert_eq 0 "$rc" "exit status"
+  assert_order "az resource list -g vpn-westus3" "az group delete -n vpn-westus3 --yes" "ssh-keygen -R 203.0.113.7"
+  assert_contains "$out" "Subscription: Test Subscription" "output before the prompt"
+  assert_eq "" "$(grep '^az ' "$SHIM_LOG" | grep -v -E "$AZ_DOWN_ALLOWED")" "az calls outside the allowlist"
+  assert_eq "az group delete -n vpn-westus3 --yes" "$(grep '^az ' "$SHIM_LOG" | grep -E 'delete|stop|deallocate|restart|update')" "destructive az calls"
+}
+test_down_not_logged_in() {
+  local err rc=0
+  err=$(echo vpn-westus3 | AZ_LOGGED_IN=0 down westus3 2>&1 >/dev/null) || rc=$?
+  assert_eq 1 "$rc" "exit status"
+  assert_contains "$err" "az login" "stderr"
+  assert_eq 0 "$(count_lines '^az group delete')" "delete calls"
+}
+# A group left behind by a run that stopped before the VM was made.
+test_down_group_without_vm() {
+  local rc=0
+  echo vpn-westus3 | AZ_GROUP_EXISTS=true AZ_PUBLIC_IP="" down westus3 >/dev/null 2>&1 || rc=$?
+  assert_eq 0 "$rc" "exit status"
+  assert_eq 1 "$(count_lines '^az group delete')" "delete calls"
+  assert_eq 0 "$(count_lines '^ssh-keygen')" "known_hosts edits"
+}
+test_down_group_exists_any_format() {
+  local rc=0 err
+  echo vpn-westus3 | AZ_GROUP_EXISTS=True down westus3 >/dev/null 2>&1 || rc=$?
+  assert_eq 0 "$rc" "exit status for 'True'"
+  assert_eq 1 "$(count_lines '^az group delete')" "delete calls"
+  : > "$SHIM_LOG"; rc=0
+  err=$(echo vpn-westus3 | AZ_GROUP_EXISTS="Result" down westus3 2>&1 >/dev/null) || rc=$?
+  assert_eq 1 "$rc" "exit status for unexpected output"
+  assert_contains "$err" "could not tell whether" "stderr"
+  assert_eq 0 "$(count_lines '^az group delete')" "delete calls"
+}
+test_down_wrong_answer() {
+  local answer rc
+  for answer in yes "" westus3 VPN-WESTUS3 "vpn-westus3 extra"; do
+    rc=0
+    echo "$answer" | AZ_GROUP_EXISTS=true down westus3 >/dev/null 2>&1 || rc=$?
+    assert_eq 1 "$rc" "exit status for answer '$answer'"
+  done
+  rc=0
+  AZ_GROUP_EXISTS=true down westus3 </dev/null >/dev/null 2>&1 || rc=$?
+  assert_eq 1 "$rc" "exit status with no input"
+  assert_eq 0 "$(count_lines '^az group delete')" "delete calls"
+  [ "$(count_lines '^az resource list')" -ge 1 ] || { OK=0; echo "    expected the script to reach the prompt"; }
+}
+test_down_foreign_group() {
+  local err rc=0
+  err=$(echo vpn-westus3 | AZ_GROUP_EXISTS=true AZ_GROUP_TAG="" down westus3 2>&1 >/dev/null) || rc=$?
+  assert_eq 1 "$rc" "exit status"
+  assert_contains "$err" "refusing to delete it" "stderr"
+  assert_eq 0 "$(count_lines '^az group delete')" "delete calls"
+  assert_eq 0 "$(count_lines '^az resource list')" "resource list calls"
+}
+test_down_missing_group() {
+  local err rc=0
+  err=$(echo vpn-westus3 | AZ_GROUP_EXISTS=false down westus3 2>&1 >/dev/null) || rc=$?
+  assert_eq 1 "$rc" "exit status"
+  assert_contains "$err" "no resource group 'vpn-westus3'" "stderr"
+  assert_eq 0 "$(count_lines '^az group delete')" "delete calls"
+}
+test_down_bad_region() {
+  local rc=0
+  echo x | down "west us" >/dev/null 2>&1 || rc=$?
+  assert_eq 1 "$rc" "exit status"
+  rc=0
+  down >/dev/null 2>&1 || rc=$?
+  assert_eq 1 "$rc" "exit status with no arguments"
+  assert_eq "" "$(shim_log)" "shim log"
+}
+
+# ---------------------------------------------------------------- setup-host
+test_setup_conf_feeds_vpn_client() {
+  # The config setup-host writes must be one vpn-client can read.
+  mkdir -p "$WG_DIR"
+  "$ROOT/setup-host" --print-wg-conf KEY123 eth0 > "$WG_DIR/wg0.conf" 2>/dev/null
+  echo SERVERPUB > "$WG_DIR/server.pub"; echo 203.0.113.7 > "$WG_DIR/endpoint"
+  vc add phone >/dev/null 2>&1
+  local c; c=$(cat "$WG_DIR/clients/phone.conf" 2>&1)
+  assert_contains "$c" "Address = 10.15.20.2/32" "client conf"
+  assert_contains "$c" "Endpoint = 203.0.113.7:51820" "client conf"
+}
+test_setup_rejects_bad_arguments() {
+  local err rc=0
+  err=$("$ROOT/setup-host" 2>&1 >/dev/null) || rc=$?
+  assert_eq 1 "$rc" "exit status without --endpoint"
+  assert_contains "$err" "--endpoint" "stderr"
+  rc=0
+  err=$("$ROOT/setup-host" --endpoint 203.0.113.7 --client "a b" 2>&1 >/dev/null) || rc=$?
+  assert_eq 1 "$rc" "exit status for a bad client name"
+  assert_contains "$err" "invalid client name" "stderr"
+}
+
+# -------------------------------------------------------------------- syntax
+test_syntax() {
+  local f out
+  for f in vpn-client setup-host azure-up azure-down update-server; do
+    [ -e "$ROOT/$f" ] || continue
+    out=$(bash -n "$ROOT/$f" 2>&1) || { OK=0; echo "    bash -n $f: $out"; }
+    [ -x "$ROOT/$f" ] || { OK=0; echo "    $f is not executable"; }
+    if command -v shellcheck >/dev/null 2>&1; then
+      out=$(shellcheck "$ROOT/$f" 2>&1) || { OK=0; echo "    shellcheck $f: $out"; }
+    fi
+  done
+}
+
+# -------------------------------------------------------------------- runner
+passed=0; failed=0
+for t in $(declare -F | awk '{print $3}' | grep '^test_'); do
+  case "$t" in *"$FILTER"*) ;; *) continue ;; esac
+  TMP=$(mktemp -d)
+  out=$(
+    export WG_DIR="$TMP/wg" SHIM_LOG="$TMP/shim.log" TEST_TMP="$TMP"
+    : > "$SHIM_LOG"
+    # No test waits for typed input; one that needs an answer pipes it in.
+    "$t" < /dev/null
+    [ "$OK" = 1 ]
+  ) && rc=0 || rc=1
+  rm -rf "$TMP"
+  if [ $rc = 0 ]; then
+    passed=$((passed + 1)); echo "PASS $t"
+  else
+    failed=$((failed + 1)); echo "FAIL $t"; [ -n "$out" ] && echo "$out"
+  fi
+done
+echo "$passed passed, $failed failed"
+[ "$failed" = 0 ]

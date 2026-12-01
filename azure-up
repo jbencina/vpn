@@ -1,0 +1,273 @@
+#!/bin/bash
+# Stand up a new VPN server (WireGuard + Pi-hole + dnscrypt-proxy) in an Azure region.
+#
+#   ./azure-up <region> [client-name]      e.g. ./azure-up westus3 phone
+#
+# Everything is created in its own resource group, vpn-<region>, tagged as made
+# by this script. Nothing outside that group is ever stopped, changed or deleted.
+# Running it again for the same region resumes where a previous run stopped.
+#
+# Optional environment overrides:
+#   VM_SIZE     VM size                      (Standard_B2ats_v2)
+#   SSH_PUBKEY  public key to install        (~/.ssh/id_ed25519.pub)
+#   SSH_SOURCE  CIDR allowed to SSH in       (this machine's public IPv4)
+#   ADMIN_USER  admin user on the VM         (azureuser)
+#   VPN_REF     branch of this repo to deploy (the branch checked out here)
+#   REPO_URL    repo the VM clones           (https://github.com/jbencina/vpn.git)
+#   IMAGE       VM image                     (Ubuntu 26.04 LTS)
+set -euo pipefail
+
+VM_SIZE="${VM_SIZE:-Standard_B2ats_v2}"
+SSH_PUBKEY="${SSH_PUBKEY:-$HOME/.ssh/id_ed25519.pub}"
+SSH_SOURCE="${SSH_SOURCE:-}"
+ADMIN_USER="${ADMIN_USER:-azureuser}"
+VPN_REF="${VPN_REF:-}"
+REPO_URL="${REPO_URL:-https://github.com/jbencina/vpn.git}"
+IMAGE="${IMAGE:-Canonical:ubuntu-26_04-lts:server:latest}"
+SSH_WAIT_TRIES="${SSH_WAIT_TRIES:-60}"
+SSH_WAIT_SLEEP="${SSH_WAIT_SLEEP:-5}"
+
+TAG_VALUE="vpn-azure-up"
+TAG="managed-by=$TAG_VALUE"
+CLIENT_NAME_RE='^[a-zA-Z0-9][a-zA-Z0-9_-]{0,14}$'
+
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+
+die() { echo "error: $*" >&2; exit 1; }
+
+usage() {
+  echo "usage: azure-up <region> [client-name]" >&2
+  exit 1
+}
+
+# The VM clones the repo from REPO_URL, so the branch must be pushed there.
+# Default to the branch checked out here; fall back to master.
+resolve_ref() {
+  local remote_sha local_sha
+  if [ -z "$VPN_REF" ]; then
+    VPN_REF=$(git -C "$SCRIPT_DIR" rev-parse --abbrev-ref HEAD 2>/dev/null) || VPN_REF=""
+    if [ -z "$VPN_REF" ] || [ "$VPN_REF" = HEAD ]; then
+      VPN_REF=master
+    fi
+  fi
+  remote_sha=$(git ls-remote --heads "$REPO_URL" "refs/heads/$VPN_REF" 2>/dev/null | cut -f1) || remote_sha=""
+  [ -n "$remote_sha" ] ||
+    die "branch '$VPN_REF' was not found at $REPO_URL; push it (git push -u origin $VPN_REF) or set VPN_REF=<branch>"
+  local_sha=$(git -C "$SCRIPT_DIR" rev-parse "refs/heads/$VPN_REF" 2>/dev/null) || local_sha=""
+  if [ -n "$local_sha" ] && [ "$local_sha" != "$remote_sha" ]; then
+    echo "warning: your local '$VPN_REF' differs from the pushed one; the server gets the pushed version" >&2
+  fi
+}
+
+# Checks that must pass before anything is created. Sets SSH_SOURCE, VPN_REF and GROUP_EXISTS.
+preflight() {
+  local ip sku restrictions tag exists subscription
+
+  [[ "$region" =~ ^[a-z0-9]+$ ]] ||
+    die "invalid region '$region': use the short Azure name, e.g. westus3"
+  [[ "$client" =~ $CLIENT_NAME_RE ]] ||
+    die "invalid client name '$client': use letters, digits, _ and -, at most 15 characters, starting with a letter or digit"
+  [ -r "$SSH_PUBKEY" ] ||
+    die "SSH public key not found at $SSH_PUBKEY; set SSH_PUBKEY=<path>"
+
+  if [ -z "$SSH_SOURCE" ]; then
+    ip=$(curl -4 -fsS --max-time 10 https://api.ipify.org) || ip=""
+    [[ "$ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] ||
+      die "could not detect your public IPv4; set SSH_SOURCE=<cidr>"
+    SSH_SOURCE="$ip/32"
+  fi
+  [[ "$SSH_SOURCE" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}(/([0-9]|[12][0-9]|3[0-2]))?$ ]] ||
+    die "SSH_SOURCE must be one IPv4 address or CIDR, e.g. 203.0.113.7/32 (got '$SSH_SOURCE')"
+
+  resolve_ref
+
+  subscription=$(az account show --query name -o tsv 2>/dev/null) ||
+    die "not logged in to Azure; run: az login"
+  echo "Subscription: $subscription"
+  echo "Region:       $region ($VM_SIZE)"
+  echo "SSH allowed:  $SSH_SOURCE"
+  echo "Deploying:    $VPN_REF"
+
+  # One line per matching size: "<name>,<reasons it is blocked in this region>".
+  # --all includes sizes this subscription may not use, so those are reported as restricted.
+  sku=$(az vm list-skus --location "$region" --size "$VM_SIZE" --all --resource-type virtualMachines \
+    --query "[?name=='$VM_SIZE'].join(',', [name, join('+', restrictions[?type=='Location'].reasonCode)])" \
+    -o tsv) || die "could not look up VM sizes in '$region'"
+  sku="${sku%%$'\n'*}"
+  [ -n "$sku" ] ||
+    die "$VM_SIZE is not offered in '$region' (or the region name is wrong)"
+  restrictions="${sku#*,}"
+  [ -z "$restrictions" ] ||
+    die "$VM_SIZE is restricted in '$region' for this subscription: $restrictions"
+
+  # Pin the output format and accept any capitalisation: an answer misread as
+  # "no such group" would skip the ownership check below.
+  exists=$(az group exists -n "$RG" -o tsv | tr '[:upper:]' '[:lower:]')
+  case "$exists" in
+    true)
+      GROUP_EXISTS=true
+      tag=$(az group show -n "$RG" --query 'tags."managed-by"' -o tsv)
+      [ "$tag" = "$TAG_VALUE" ] ||
+        die "resource group '$RG' exists and was not created by azure-up; refusing to touch it"
+      ;;
+    false) GROUP_EXISTS=false ;;
+    *) die "could not tell whether resource group '$RG' exists (az answered '$exists')" ;;
+  esac
+}
+
+ssh_vm() { ssh "${SSH_OPTS[@]}" "$ADMIN_USER@$ip" "$@"; }
+# Same, but never stops to ask for a passphrase or password; used while polling.
+ssh_vm_quiet() { ssh "${SSH_OPTS[@]}" -o BatchMode=yes "$ADMIN_USER@$ip" "$@"; }
+
+wait_for_ssh() {
+  local i=0 err=""
+  while [ "$i" -lt "$SSH_WAIT_TRIES" ]; do
+    if err=$(ssh_vm_quiet true 2>&1 >/dev/null); then
+      return 0
+    fi
+    i=$((i + 1))
+    sleep "$SSH_WAIT_SLEEP"
+  done
+  die "SSH to $ip did not come up; check that your SSH key is loaded (ssh-add -l) and that $SSH_SOURCE is your current address. Last ssh error: ${err:-none}"
+}
+
+# Reboot, then wait until the VM answers with a new boot ID.
+reboot_vm() {
+  local before now i=0
+  before=$(ssh_vm cat /proc/sys/kernel/random/boot_id) || die "lost SSH to $ip before the reboot"
+  ssh_vm 'sudo systemctl reboot' || true
+  while [ "$i" -lt "$SSH_WAIT_TRIES" ]; do
+    now=$(ssh_vm_quiet cat /proc/sys/kernel/random/boot_id 2>/dev/null) || now=""
+    if [ -n "$now" ] && [ "$now" != "$before" ]; then
+      return 0
+    fi
+    i=$((i + 1))
+    sleep "$SSH_WAIT_SLEEP"
+  done
+  die "$ip did not come back after the reboot"
+}
+
+# The server keeps the client's private key only to show the QR code. Anything but
+# "yes" (including no answer at all) keeps it.
+offer_to_forget() {
+  local answer=""
+  printf "Once the app shows the tunnel, type 'yes' to delete the client's key from the server: "
+  read -r answer || true
+  if [ "$answer" = yes ]; then
+    ssh_vm "sudo ~/vpn/vpn-client forget $client"
+  else
+    echo
+    echo "Key kept. Delete it later with: ssh $ADMIN_USER@$ip \"sudo ~/vpn/vpn-client forget $client\""
+  fi
+}
+
+provision() {
+  local vm_exists=false rc=0 ref repo
+
+  if [ "$GROUP_EXISTS" = true ]; then
+    # Exit status 3 is the Azure CLI's "not found"; anything else is a real error.
+    az vm show -g "$RG" -n "$VM" -o none 2>/dev/null || rc=$?
+    case "$rc" in
+      0) vm_exists=true ;;
+      3) ;;
+      *) die "could not check whether VM '$VM' exists in '$RG' (az exit status $rc)" ;;
+    esac
+  else
+    echo "Creating resource group $RG"
+    az group create -n "$RG" -l "$region" --tags "$TAG" -o none
+  fi
+
+  if [ "$vm_exists" = false ]; then
+    echo "Creating firewall $NSG (UDP 51820 from anywhere)"
+    az network nsg create -g "$RG" -n "$NSG" -l "$region" --tags "$TAG" -o none
+    az network nsg rule create -g "$RG" --nsg-name "$NSG" -n wireguard --priority 100 \
+      --direction Inbound --access Allow --protocol Udp \
+      --source-address-prefixes '*' --destination-port-ranges 51820 -o none
+  fi
+
+  echo "Allowing SSH from $SSH_SOURCE"
+  az network nsg rule create -g "$RG" --nsg-name "$NSG" -n ssh --priority 110 \
+    --direction Inbound --access Allow --protocol Tcp \
+    --source-address-prefixes "$SSH_SOURCE" --destination-port-ranges 22 -o none
+
+  if [ "$vm_exists" = false ]; then
+    echo "Creating VM $VM (this takes a minute or two)"
+    az vm create -g "$RG" -n "$VM" -l "$region" --image "$IMAGE" --size "$VM_SIZE" \
+      --admin-username "$ADMIN_USER" --authentication-type ssh --ssh-key-values "$SSH_PUBKEY" \
+      --nsg "$NSG" --public-ip-sku Standard --public-ip-address-allocation static \
+      --storage-sku StandardSSD_LRS --os-disk-size-gb 30 --tags "$TAG" -o none
+  else
+    echo "VM $VM already exists; resuming setup"
+  fi
+
+  ip=$(az vm show -d -g "$RG" -n "$VM" --query publicIps -o tsv)
+  [[ "$ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] ||
+    die "VM '$VM' has no public IP address"
+  echo "Public IP:    $ip"
+
+  if [ "$vm_exists" = false ]; then
+    # A brand-new VM can be handed an address this machine has seen before.
+    ssh-keygen -R "$ip" >/dev/null 2>&1 || true
+  fi
+
+  echo "Waiting for SSH"
+  wait_for_ssh
+
+  echo "Setting up the server (several minutes on first run)"
+  ref=$(printf '%q' "$VPN_REF")
+  repo=$(printf '%q' "$REPO_URL")
+  ssh_vm "set -e
+cloud-init status --wait >/dev/null 2>&1 || true
+command -v git >/dev/null || { sudo apt-get -o DPkg::Lock::Timeout=300 update -q && sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y -q git; }
+if [ -d ~/vpn/.git ]; then
+  git -C ~/vpn fetch $repo $ref
+  git -C ~/vpn checkout -B $ref FETCH_HEAD
+else
+  git clone --branch $ref $repo ~/vpn
+fi
+~/vpn/setup-host --endpoint $ip --client $client" ||
+    die "server setup failed; fix the cause and run the same command again to resume"
+
+  echo "Rebooting to confirm everything starts on its own"
+  reboot_vm
+  ssh_vm '~/vpn/setup-host --verify' ||
+    die "health check failed after the reboot; see the FAIL lines above"
+
+  echo
+  if ssh_vm "sudo test -e /etc/wireguard/clients/$client.conf"; then
+    echo "Scan this in the WireGuard app:"
+    ssh_vm "sudo ~/vpn/vpn-client qr $client"
+    offer_to_forget
+  else
+    echo "Client '$client' is already set up; its key is no longer on the server."
+  fi
+
+  cat <<SUMMARY
+
+VPN is up in $region.
+  Endpoint:       $ip:51820
+  SSH:            ssh $ADMIN_USER@$ip   (allowed from $SSH_SOURCE; from elsewhere, connect the VPN and use 10.15.20.1)
+  Pi-hole admin:  http://10.15.20.1:8080/admin   (through the tunnel)
+  Admin password: ssh -t $ADMIN_USER@$ip "sudo docker exec -it pihole pihole setpassword"   (sets a new one)
+  More clients:   ssh $ADMIN_USER@$ip "sudo ~/vpn/vpn-client add <name> && sudo ~/vpn/vpn-client qr <name>"
+  After scanning: ssh $ADMIN_USER@$ip "sudo ~/vpn/vpn-client forget <name>"   (deletes the client's key from the server)
+  Remove client:  ssh $ADMIN_USER@$ip "sudo ~/vpn/vpn-client remove <name>"
+  Tear down:      ./azure-down $region
+SUMMARY
+}
+
+[ $# -ge 1 ] && [ $# -le 2 ] || usage
+region="$1"
+client="${2:-phone}"
+RG="vpn-$region"
+VM="vpn-$region"
+NSG="vpn-$region-nsg"
+
+SSH_OPTS=(-o StrictHostKeyChecking=accept-new -o ConnectTimeout=5 -o ServerAliveInterval=30)
+# Use the private key that matches SSH_PUBKEY when it sits next to it.
+if [ "${SSH_PUBKEY%.pub}" != "$SSH_PUBKEY" ] && [ -r "${SSH_PUBKEY%.pub}" ]; then
+  SSH_OPTS+=(-i "${SSH_PUBKEY%.pub}" -o IdentitiesOnly=yes)
+fi
+
+preflight
+provision

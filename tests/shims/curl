@@ -1,0 +1,5 @@
+#!/bin/bash
+echo "curl $*" >> "${SHIM_LOG:-/dev/null}"
+out="${CURL_OUT-198.51.100.4}"
+[ -z "$out" ] || printf '%s\n' "$out"
+exit "${CURL_RC:-0}"

@@ -1,13 +1,24 @@
-# PiHole + DNS over HTTPS
+# WireGuard VPN + PiHole + DNS over HTTPS
 
 ## Overview
-This sets up PiHole for DNS-level ad/tracker blocking with encrypted upstream DNS via
-DNS over HTTPS (DoH) using dnscrypt-proxy. Two containers run via Docker Compose:
+A self-hosted VPN server that blocks ads and trackers and encrypts its DNS lookups. It
+has three parts:
 
-1. **dnscrypt-proxy** - Built from source, forwards DNS queries to Cloudflare over HTTPS
-2. **PiHole** - Intercepts spam, trackers, and malicious domains
+1. **WireGuard** - Runs on the host and carries client traffic
+2. **PiHole** - Container that intercepts spam, trackers, and malicious domains
+3. **dnscrypt-proxy** - Container built from source that forwards DNS queries to
+   Cloudflare over HTTPS (DoH)
+
+There are three ways to run it:
+- **On Azure**: one command builds everything. See [Azure quick start](#azure-quick-start).
+- **On your own Ubuntu 26.04 host**: one script installs everything. See
+  [Your own host](#your-own-host).
+- **DNS only, without the VPN** (for example as a home network's DNS server): follow the
+  manual steps in [Requirements](#requirements) through [Setup](#setup).
 
 ## Requirements
+These manual steps are for the DNS-only install. `azure-up` and `setup-host` do them for
+you.
 - Docker and Docker Compose
 - Port 53 available on the host (see below)
 
@@ -18,7 +29,9 @@ sudo nano /etc/systemd/resolved.conf
 # Uncomment and set:
 DNSStubListener=no
 
-# Save and reboot
+# Save, then keep the host's own DNS working:
+sudo ln -sf /run/systemd/resolve/resolv.conf /etc/resolv.conf
+sudo systemctl restart systemd-resolved
 ```
 
 ## Setup
@@ -41,23 +54,30 @@ Once the stack is running, restore the system DNS to point back at this machine
 (`nameserver <this machine's IP>`) so all queries go through PiHole.
 
 ## Networking
-Both containers run on a private `172.20.0.0/24` bridge network with static IPs, and PiHole
-publishes ports 53 (TCP/UDP) and 80 to the host. PiHole is configured to use
-dnscrypt-proxy (`172.20.0.3#5053`) as its upstream resolver via `FTLCONF_dns_upstreams`.
-Because that setting comes from the environment, it is pinned and cannot be changed in the
-admin UI — edit `docker-compose.yaml` to change upstreams.
+Both containers run on a private `172.20.0.0/24` bridge network with static IPs. PiHole
+publishes ports 53 (TCP/UDP) and 8080 to the host; the admin page is at
+`http://<host>:8080/admin`.
 
-`FTLCONF_dns_listeningMode: 'ALL'` is required in bridge mode. PiHole's default (`LOCAL`)
-only answers clients on a subnet attached to its own interface, which is just
-`172.20.0.0/24` inside the container, so LAN clients would be refused.
+On a machine with a public IP address, block ports 53 and 8080 from the internet with a
+cloud firewall or router. Docker publishes them on every interface and `ufw` does not
+filter them. `setup-host` (and so `azure-up`) also blocks both ports on the host's public
+network interface, as a second layer; the manual DNS-only install does not.
+
+Settings in `docker-compose.yaml`:
+- `FTLCONF_dns_upstreams` points PiHole at dnscrypt-proxy (`172.20.0.3#5053`). It is pinned
+  there and cannot be changed in the admin UI.
+- `FTLCONF_dns_listeningMode: 'ALL'` is required in bridge mode. PiHole's default (`LOCAL`)
+  would refuse LAN clients, because they are not on the container's own subnet.
+- `FTLCONF_webserver_port: '8080'` makes PiHole listen on the published port. A fresh
+  PiHole listens on 80.
 
 ## Admin password
-On first start, PiHole v6 generates a random admin/API password and logs it. The hash is
-stored in `etc-pihole/pihole.toml`, so it persists across restarts and updates:
+On first start, PiHole logs a random admin password:
 ```bash
 docker logs pihole 2>&1 | grep -i password
 ```
-If that first-start log is gone, set a new one:
+That log is lost when the container is recreated (any config change or update). After
+that, set a new password:
 ```bash
 docker exec -it pihole pihole setpassword
 ```
@@ -70,15 +90,79 @@ the latest upstream release:
 ./update-server
 ```
 
-## WireGuard VPN
-To use PiHole ad blocking and DoH when away from your network, install
-[PiVPN](https://pivpn.io) on the same host:
+## Azure quick start
+One command builds a VPN server in any Azure region: a VM, a firewall, this PiHole stack
+and WireGuard.
+
+You need:
+- the [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli), logged in with
+  `az login`
+- an SSH key at `~/.ssh/id_ed25519.pub` (run `ssh-add` first if it has a passphrase)
+- your current branch pushed to GitHub, because the VM clones this repo
+
 ```bash
-curl -L https://install.pivpn.io | bash
+./azure-up westus3      # build the server; ends with a QR code for the WireGuard app
+./azure-down westus3    # delete it, after you type the group name to confirm
 ```
 
-During setup, set the DNS to the VPN host's tunnel address (e.g. `10.15.20.1`) so all
-VPN client traffic routes through PiHole.
+Good to know:
+- The region is the short Azure name; `az account list-locations -o table` lists them.
+- A run takes several minutes. The first check alone can take a minute or two.
+- Everything is created in a resource group named `vpn-<region>`. The scripts refuse to
+  touch anything outside groups they created.
+- The firewall allows WireGuard (UDP 51820) from anywhere and SSH only from the address
+  you ran the script from. Nothing else is open; do not open ports 53 or 8080.
+- The first client is named `phone`. To choose a name, add it: `./azure-up westus3 tablet`.
+- After the QR code, `azure-up` offers to delete the client's key from the server. Say
+  `yes` once the app shows the tunnel: the server only keeps the key to show the QR code,
+  and the phone keeps working without it.
+- Running `azure-up` again is safe. It updates the server to what you have pushed, allows
+  SSH from your current address, and reboots the VM. Keys and clients are kept. If you
+  chose a client name, pass it again.
+- The server updates itself. `azure-up` installs every pending update. After that,
+  security updates install daily, and it reboots at 09:30 UTC when one needs it, which
+  drops the VPN for a minute. PiHole and dnscrypt-proxy update on Sundays at about
+  10:30 UTC. `REBOOT_TIME` and `UPDATE_CALENDAR` at the top of `setup-host` change the
+  times.
+- Defaults such as the VM size and SSH key can be changed with the environment variables
+  listed at the top of `azure-up`.
+
+### On the server
+With the VPN connected, the admin page is at `http://10.15.20.1:8080/admin` and SSH is
+`ssh azureuser@10.15.20.1`.
+```bash
+sudo ~/vpn/vpn-client add laptop                  # add a client
+sudo ~/vpn/vpn-client qr laptop                   # show its QR code
+sudo ~/vpn/vpn-client forget laptop               # after scanning: delete its key from the server
+sudo ~/vpn/vpn-client list                        # list clients
+sudo ~/vpn/vpn-client remove laptop               # revoke a client
+sudo docker exec -it pihole pihole setpassword    # set the admin password
+~/vpn/update-server                               # update PiHole and dnscrypt-proxy now
+```
+A client whose key was deleted keeps working, but its QR code cannot be shown again. If
+you lose the phone's config, remove the client and add it again.
+
+The VPN carries IPv4 only. IPv6 is blocked so it cannot leak around the VPN.
+
+### Tests
+`./tests/run` replaces every outside command (`az`, `ssh`, `git`, `curl`, `wg` and the
+rest) with a fake from `tests/shims`, so it never contacts Azure or a server.
+
+## Your own host
+On an Ubuntu 26.04 host with a public address, run this from a clone of this repo, as a
+normal user who can sudo:
+```bash
+./setup-host --endpoint <public-ip-or-hostname>
+```
+It installs Docker, starts PiHole and dnscrypt-proxy, and sets up WireGuard with a first
+client named `phone` (add `--client <name>` to choose another name). Show that client's
+QR code with `sudo ./vpn-client qr phone`. The commands under
+[On the server](#on-the-server) work here too, from wherever you cloned the repo.
+
+It blocks ports 53 and 8080 on the public network interface and turns on the automatic
+updates described above. It does not set up any other firewall: allow UDP 51820 in for
+WireGuard, and see [Networking](#networking). Because of that block, do not use it for a
+DNS server that LAN clients reach directly; follow the manual steps instead.
 
 ## Verify DoH
 Visit https://1.1.1.1/help to confirm DNS over HTTPS is working.

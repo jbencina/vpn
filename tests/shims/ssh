@@ -1,0 +1,20 @@
+#!/bin/bash
+# Fake ssh for tests: logs the call and never opens a connection.
+echo "ssh $*" >> "${SHIM_LOG:-/dev/null}"
+seen_dest=0
+for arg in "$@"; do
+  if [ "$seen_dest" = 1 ]; then
+    case "$arg" in -*) echo "fake ssh: option '$arg' after the destination" >&2; exit 127 ;; esac
+    break
+  fi
+  case "$arg" in *@*) seen_dest=1 ;; esac
+done
+case "$*" in
+  # Differs on every call, like a reboot, unless the test pins it to model a VM that never restarts.
+  *boot_id*) echo "${SSH_BOOT_ID:-boot-$(wc -l < "$SHIM_LOG" | tr -d ' ')}" ;;
+esac
+[ -z "${SSH_STDERR:-}" ] || echo "$SSH_STDERR" >&2
+if [ -n "${SSH_FAIL_MATCH:-}" ]; then
+  case "$*" in *"$SSH_FAIL_MATCH"*) exit 1 ;; esac
+fi
+exit "${SSH_RC:-0}"
