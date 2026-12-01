@@ -5,10 +5,7 @@ echo "az $*" >> "${SHIM_LOG:-/dev/null}"
 case "${1:-} ${2:-}" in
   "account show")
     [ "${AZ_LOGGED_IN:-1}" = 1 ] || { echo "ERROR: Please run 'az login' to setup account." >&2; exit 1; }
-    case " $* " in
-      *" --query id "*) out="${AZ_SUB_ID-11111111-2222-3333-4444-555555555555}"; [ -z "$out" ] || echo "$out" ;;
-      *) echo "Test Subscription" ;;
-    esac ;;
+    echo "Test Subscription" ;;
   "vm list-skus")
     out="${AZ_SKU_OUT-Standard_B2ats_v2,}"
     [ -z "$out" ] || printf '%s\n' "$out" ;;

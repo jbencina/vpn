@@ -7,9 +7,8 @@ DNS over HTTPS (DoH) using dnscrypt-proxy. Two containers run via Docker Compose
 1. **dnscrypt-proxy** - Built from source, forwards DNS queries to Cloudflare over HTTPS
 2. **PiHole** - Intercepts spam, trackers, and malicious domains
 
-To run it as a WireGuard VPN server on Azure, skip to [Azure quick start](#azure-quick-start):
-one command builds the VM and everything on it. The sections before that cover running the
-stack on a host you set up yourself.
+To run it as a VPN server on Azure, one command does everything: see
+[Azure quick start](#azure-quick-start).
 
 ## Requirements
 - Docker and Docker Compose
@@ -22,8 +21,7 @@ sudo nano /etc/systemd/resolved.conf
 # Uncomment and set:
 DNSStubListener=no
 
-# Save, then point the host at its real upstream resolver instead of the
-# listener that was just turned off, and restart the service:
+# Save, then keep the host's own DNS working:
 sudo ln -sf /run/systemd/resolve/resolv.conf /etc/resolv.conf
 sudo systemctl restart systemd-resolved
 ```
@@ -48,34 +46,29 @@ Once the stack is running, restore the system DNS to point back at this machine
 (`nameserver <this machine's IP>`) so all queries go through PiHole.
 
 ## Networking
-Both containers run on a private `172.20.0.0/24` bridge network with static IPs, and PiHole
-publishes ports 53 (TCP/UDP) and 8080 to the host. The admin page is at
-`http://<host>:8080/admin`. `FTLCONF_webserver_port: '8080'` makes PiHole listen on that
-port; without it a fresh PiHole listens on 80 and the published port reaches nothing.
+Both containers run on a private `172.20.0.0/24` bridge network with static IPs. PiHole
+publishes ports 53 (TCP/UDP) and 8080 to the host; the admin page is at
+`http://<host>:8080/admin`.
 
-PiHole is configured to use
-dnscrypt-proxy (`172.20.0.3#5053`) as its upstream resolver via `FTLCONF_dns_upstreams`.
-Because that setting comes from the environment, it is pinned and cannot be changed in the
-admin UI — edit `docker-compose.yaml` to change upstreams.
+On a machine with a public IP address, block ports 53 and 8080 from the internet with a
+cloud firewall or router. Docker publishes them on every interface and `ufw` does not
+filter them.
 
-Docker publishes these ports on every interface of the host, and host firewalls such as
-`ufw` do not filter them. On a machine with a public IP address, block TCP/UDP 53 and TCP
-8080 from the internet with a firewall in front of it (a cloud security group or your
-router); otherwise it is a public DNS resolver with a public admin page.
-
-`FTLCONF_dns_listeningMode: 'ALL'` is required in bridge mode. PiHole's default (`LOCAL`)
-only answers clients on a subnet attached to its own interface, which is just
-`172.20.0.0/24` inside the container, so LAN clients would be refused.
+Settings in `docker-compose.yaml`:
+- `FTLCONF_dns_upstreams` points PiHole at dnscrypt-proxy (`172.20.0.3#5053`). It is pinned
+  there and cannot be changed in the admin UI.
+- `FTLCONF_dns_listeningMode: 'ALL'` is required in bridge mode. PiHole's default (`LOCAL`)
+  would refuse LAN clients, because they are not on the container's own subnet.
+- `FTLCONF_webserver_port: '8080'` makes PiHole listen on the published port. A fresh
+  PiHole listens on 80.
 
 ## Admin password
-On first start, PiHole v6 generates a random admin/API password and logs it:
+On first start, PiHole logs a random admin password:
 ```bash
 docker logs pihole 2>&1 | grep -i password
 ```
-That line is only in the logs of the first container. Docker replaces the container on any
-config change or update, and the logs go with it. The password itself is kept, as a hash in
-`etc-pihole/pihole.toml`, so it cannot be read back. Once the log line is gone, set a new
-password:
+That log is lost when the container is recreated (any config change or update). After
+that, set a new password:
 ```bash
 docker exec -it pihole pihole setpassword
 ```
@@ -89,120 +82,60 @@ the latest upstream release:
 ```
 
 ## Azure quick start
-`azure-up` builds a complete VPN server in any Azure region: a VM, a firewall, this
-PiHole + dnscrypt-proxy stack, and a WireGuard server with one client.
+One command builds a VPN server in any Azure region: a VM, a firewall, this PiHole stack
+and WireGuard.
 
-Before the first run:
-- install the [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli) and log
-  in with `az login`
-- have an SSH key at `~/.ssh/id_ed25519.pub`; if the key has a passphrase, load it first
-  with `ssh-add`, because the script cannot stop to ask for it
-- push the branch you are on: the VM clones this repo from GitHub
+You need:
+- the [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli), logged in with
+  `az login`
+- an SSH key at `~/.ssh/id_ed25519.pub` (run `ssh-add` first if it has a passphrase)
+- your current branch pushed to GitHub, because the VM clones this repo
 
-Then:
 ```bash
-./azure-up westus3            # client is named "phone"
-./azure-up westus3 tablet     # or pick the first client's name
-```
-The region is the short Azure name, such as `westus3` or `northeurope`;
-`az account list-locations -o table` lists them. The script first checks that the VM size
-is available there, which alone can take a minute or two, and creates nothing if it is not.
-The whole run takes several minutes and ends with a health check and a QR code to scan in
-the WireGuard app.
-
-Running the same command again is safe. It creates nothing new and keeps the WireGuard
-keys and clients, so the QR code stays valid. If you named the first client, pass the same
-name again; otherwise a client named `phone` is added. It does:
-- resume a run that stopped partway
-- update the server to the pushed version of the branch
-- re-apply the SSH firewall rule for your current address
-- reboot the VM, so the VPN drops for about a minute
-
-What it creates, all in a resource group named `vpn-<region>`:
-- a `Standard_B2ats_v2` VM running Ubuntu 24.04, with a static public IP, a 30 GB disk and
-  its own virtual network
-- a firewall that allows WireGuard (UDP 51820) from anywhere and SSH (TCP 22) only from
-  the public IP you ran the script from
-
-The scripts only ever act on resource groups they created and tagged
-(`managed-by=vpn-azure-up`); they refuse any other group and never touch a VM outside
-those groups. They work in the subscription that is active in `az` when they start, print
-its name, and stay on it for the whole run.
-
-Optional environment overrides:
-
-| Variable | Default | Purpose |
-|---|---|---|
-| `VM_SIZE` | `Standard_B2ats_v2` | VM size |
-| `SSH_PUBKEY` | `~/.ssh/id_ed25519.pub` | Public key installed on the VM |
-| `SSH_SOURCE` | your current public IPv4 | CIDR allowed to SSH in |
-| `ADMIN_USER` | `azureuser` | Admin user on the VM |
-| `VPN_REF` | the branch checked out locally | Branch of this repo the VM deploys; it must be pushed |
-| `REPO_URL` | this repo on GitHub | Repo the VM clones |
-| `IMAGE` | Ubuntu 24.04 LTS | VM image |
-
-### Clients
-Run these on the server (`ssh azureuser@<ip>`):
-```bash
-sudo ~/vpn/vpn-client add laptop      # create a client
-sudo ~/vpn/vpn-client qr laptop       # show its QR code
-sudo ~/vpn/vpn-client list            # names and tunnel addresses
-sudo ~/vpn/vpn-client remove laptop   # revoke it
-```
-Client configs are kept in `/etc/wireguard/clients/`.
-
-Clients send all traffic through the VPN and use PiHole for DNS. The server carries IPv4
-only: IPv6 traffic also goes into the tunnel, where it is dropped, so it cannot leak around
-the VPN, and sites that are IPv6-only will not load.
-
-### Admin page and SSH
-With the VPN connected, the PiHole admin page is at `http://10.15.20.1:8080/admin` and SSH
-works from anywhere as `ssh azureuser@10.15.20.1`. To set the admin password:
-```bash
-ssh -t azureuser@<ip> "sudo docker exec -it pihole pihole setpassword"
+./azure-up westus3      # build the server; ends with a QR code for the WireGuard app
+./azure-down westus3    # delete it, after you type the group name to confirm
 ```
 
-### Firewall
-Ports 53 and 8080 are not open to the internet, but only the Azure firewall keeps them
-closed: on the VM, Docker publishes both on every interface. Do not add a rule that opens
-them, or the server becomes a public DNS resolver with a public admin page. To see the
-rules in force (there should be exactly two, `wireguard` and `ssh`):
-```bash
-az network nsg rule list -g vpn-<region> --nsg-name vpn-<region>-nsg -o table
-```
+Good to know:
+- The region is the short Azure name; `az account list-locations -o table` lists them.
+- A run takes several minutes. The first check alone can take a minute or two.
+- Everything is created in a resource group named `vpn-<region>`. The scripts refuse to
+  touch anything outside groups they created.
+- The firewall allows WireGuard (UDP 51820) from anywhere and SSH only from the address
+  you ran the script from. Nothing else is open; do not open ports 53 or 8080.
+- The first client is named `phone`. To choose a name, add it: `./azure-up westus3 tablet`.
+- Running `azure-up` again is safe. It updates the server to what you have pushed, allows
+  SSH from your current address, and reboots the VM. Keys and clients are kept. If you
+  chose a client name, pass it again.
+- Defaults such as the VM size and SSH key can be changed with the environment variables
+  listed at the top of `azure-up`.
 
-### Updating a server
-To deploy changes to this repo, push them and run `./azure-up <region>` again. To pull the
-latest PiHole image and rebuild dnscrypt-proxy, run the update script on the server:
+### On the server
+With the VPN connected, the admin page is at `http://10.15.20.1:8080/admin` and SSH is
+`ssh azureuser@10.15.20.1`.
 ```bash
-ssh azureuser@<ip> '~/vpn/update-server'
+sudo ~/vpn/vpn-client add laptop                  # add a client
+sudo ~/vpn/vpn-client qr laptop                   # show its QR code
+sudo ~/vpn/vpn-client list                        # list clients
+sudo ~/vpn/vpn-client remove laptop               # revoke a client
+sudo docker exec -it pihole pihole setpassword    # set the admin password
+~/vpn/update-server                               # update PiHole and dnscrypt-proxy
 ```
-
-### Tear down
-```bash
-./azure-down westus3
-```
-Lists what is in `vpn-westus3`, asks you to type the group name, then deletes the group
-and everything in it. Nothing outside that group is touched. Azure may have created a
-group named `NetworkWatcherRG` on its own when the server's network was made; it is free
-and is left in place.
+The VPN carries IPv4 only. IPv6 is blocked so it cannot leak around the VPN.
 
 ### Tests
-`./tests/run` runs the script tests. They use fake `az` and `ssh` commands and never
-contact Azure or a server.
+`./tests/run` uses fake `az` and `ssh` commands and never contacts Azure or a server.
 
 ## WireGuard VPN
-`azure-up` sets up WireGuard for you. On a host you set up by hand, run
-`./setup-host --endpoint <public-ip>` from a clone of this repo (Ubuntu 24.04). It does not
-configure a firewall, so first make sure only UDP 51820 and SSH can reach the host from the
-internet (see [Networking](#networking)). Or install [PiVPN](https://pivpn.io) on the same
-host:
+`azure-up` sets up WireGuard for you. On your own Ubuntu 24.04 host, run
+`./setup-host --endpoint <public-ip>` from a clone of this repo. It does not set up a
+firewall, so see [Networking](#networking) first.
+
+Or install [PiVPN](https://pivpn.io) and set its DNS to the VPN host's tunnel address
+(e.g. `10.15.20.1`) so client traffic goes through PiHole:
 ```bash
 curl -L https://install.pivpn.io | bash
 ```
-
-During setup, set the DNS to the VPN host's tunnel address (e.g. `10.15.20.1`) so all
-VPN client traffic routes through PiHole.
 
 ## Verify DoH
 Visit https://1.1.1.1/help to confirm DNS over HTTPS is working.

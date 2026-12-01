@@ -18,15 +18,10 @@ region="$1"
 RG="vpn-$region"
 VM="vpn-$region"
 
-# Every Azure call names the subscription checked here, so changing the default
-# subscription in another terminal while the prompt waits cannot redirect the delete.
-SUB=$(az account show --query id -o tsv 2>/dev/null) ||
+subscription=$(az account show --query name -o tsv 2>/dev/null) ||
   die "not logged in to Azure; run: az login"
-[ -n "$SUB" ] || die "could not read the active Azure subscription; run: az account show"
-azs() { az "$@" --subscription "$SUB"; }
-subscription=$(azs account show --query name -o tsv 2>/dev/null) || subscription="$SUB"
 
-exists=$(azs group exists -n "$RG" -o tsv | tr '[:upper:]' '[:lower:]') ||
+exists=$(az group exists -n "$RG" -o tsv | tr '[:upper:]' '[:lower:]') ||
   die "could not query Azure; run: az login"
 case "$exists" in
   true) ;;
@@ -34,15 +29,15 @@ case "$exists" in
   *) die "could not tell whether resource group '$RG' exists (az answered '$exists')" ;;
 esac
 
-tag=$(azs group show -n "$RG" --query 'tags."managed-by"' -o tsv)
+tag=$(az group show -n "$RG" --query 'tags."managed-by"' -o tsv)
 [ "$tag" = "$TAG_VALUE" ] ||
   die "resource group '$RG' was not created by azure-up; refusing to delete it"
 
-ip=$(azs vm show -d -g "$RG" -n "$VM" --query publicIps -o tsv 2>/dev/null) || ip=""
+ip=$(az vm show -d -g "$RG" -n "$VM" --query publicIps -o tsv 2>/dev/null) || ip=""
 
 echo "Subscription: $subscription"
 echo "Resource group $RG contains:"
-azs resource list -g "$RG" -o table
+az resource list -g "$RG" -o table
 echo
 printf "Type '%s' to delete everything above: " "$RG"
 answer=""
@@ -53,7 +48,7 @@ if [ "$answer" != "$RG" ]; then
 fi
 
 echo "Deleting $RG (this takes a few minutes)"
-azs group delete -n "$RG" --yes
+az group delete -n "$RG" --yes
 
 if [ -n "$ip" ]; then
   ssh-keygen -R "$ip" >/dev/null 2>&1 || true

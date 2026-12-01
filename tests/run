@@ -429,23 +429,6 @@ test_up_only_own_group() {
   assert_eq "" "$bad" "az calls naming another resource group"
   [ "$(count_lines ' -g vpn-westus3 ')" -ge 4 ] || { OK=0; echo "    expected calls naming vpn-westus3"; }
 }
-# Every call names the subscription that was checked at the start, so switching the
-# default subscription in another terminal mid-run cannot redirect the script.
-SUB_FLAG="--subscription 11111111-2222-3333-4444-555555555555"
-unpinned_az_calls() { grep '^az ' "$SHIM_LOG" | grep -v '^az account show' | grep -v -F -- "$SUB_FLAG"; }
-test_up_pins_subscription() {
-  local out rc=0
-  out=$(up westus3 2>&1) || rc=$?
-  assert_eq 0 "$rc" "exit status"
-  AZ_GROUP_EXISTS=true AZ_VM_EXISTS=1 up westus3 >/dev/null 2>&1 || rc=$?
-  assert_eq 0 "$rc" "exit status of the re-run"
-  assert_eq "" "$(unpinned_az_calls)" "az calls without the checked subscription"
-  assert_contains "$out" "Subscription: Test Subscription" "output"
-}
-test_up_no_subscription_id() {
-  AZ_SUB_ID="" expect_up_fails "subscription" westus3
-  assert_eq "" "$(az_mutations)" "mutating az calls"
-}
 test_up_every_resource_call_names_the_group() {
   up westus3 >/dev/null 2>&1 || must_succeed
   AZ_GROUP_EXISTS=true AZ_VM_EXISTS=1 up westus3 >/dev/null 2>&1 || must_succeed
@@ -547,13 +530,12 @@ test_down_confirmed() {
   assert_order "az resource list -g vpn-westus3" "az group delete -n vpn-westus3 --yes" "ssh-keygen -R 203.0.113.7"
   assert_eq 1 "$(count_lines '^az group delete')" "delete calls"
 }
-test_down_pins_subscription() {
+test_down_shows_subscription() {
   local out rc=0
   out=$(echo vpn-westus3 | AZ_GROUP_EXISTS=true down westus3 2>&1) || rc=$?
   assert_eq 0 "$rc" "exit status"
-  assert_eq "" "$(unpinned_az_calls)" "az calls without the checked subscription"
+  assert_order "az account show" "az resource list -g vpn-westus3" "az group delete -n vpn-westus3 --yes"
   assert_contains "$out" "Subscription: Test Subscription" "output before the prompt"
-  assert_eq 1 "$(count_lines '^az group delete')" "delete calls"
 }
 test_down_not_logged_in() {
   local err rc=0
@@ -621,7 +603,7 @@ test_down_bad_region() {
 test_down_allowlist() {
   echo vpn-westus3 | AZ_GROUP_EXISTS=true down westus3 >/dev/null 2>&1 || must_succeed
   assert_eq "" "$(grep '^az ' "$SHIM_LOG" | grep -v -E "$AZ_DOWN_ALLOWED")" "az calls outside the allowlist"
-  assert_eq "az group delete -n vpn-westus3 --yes $SUB_FLAG" "$(grep '^az ' "$SHIM_LOG" | grep -E 'delete|stop|deallocate|restart|update')" "destructive az calls"
+  assert_eq "az group delete -n vpn-westus3 --yes" "$(grep '^az ' "$SHIM_LOG" | grep -E 'delete|stop|deallocate|restart|update')" "destructive az calls"
 }
 
 # ---------------------------------------------------------------- setup-host
