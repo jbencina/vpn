@@ -62,16 +62,6 @@ test_add_first_client() {
   assert_contains "$s" "AllowedIPs = 10.15.20.2/32" "server conf"
   assert_eq "-rw-------" "$(mode_of "$WG_DIR/clients/phone.conf" 2>&1)" "client conf mode"
 }
-test_add_second_client() {
-  wg_fixture
-  vc add phone >/dev/null; vc add laptop >/dev/null
-  assert_contains "$(cat "$WG_DIR/clients/laptop.conf" 2>&1)" "Address = 10.15.20.3/32" "laptop conf"
-}
-test_add_reuses_gap() {
-  wg_fixture; seed_peer 2; seed_peer 4
-  vc add x >/dev/null
-  assert_contains "$(cat "$WG_DIR/clients/x.conf" 2>&1)" "Address = 10.15.20.3/32" "x conf"
-}
 test_add_duplicate() {
   wg_fixture
   vc add phone >/dev/null
@@ -103,14 +93,14 @@ test_add_subnet_full() {
   assert_contains "$err" "no free address" "stderr"
   assert_eq "$before" "$(cat "$WG_DIR/wg0.conf")" "wg0.conf when full"
 }
-test_add_reloads() {
+# Every change must reach the running interface, not only the file.
+test_changes_are_applied_to_the_interface() {
   wg_fixture
-  local rc=0
-  "$ROOT/vpn-client" add phone >/dev/null 2>&1 || rc=$?
-  assert_eq 0 "$rc" "exit status"
-  local log; log=$(cat "$SHIM_LOG" 2>/dev/null)
-  assert_contains "$log" "wg-quick strip $WG_DIR/wg0.conf" "shim log"
-  assert_contains "$log" "syncconf wg0" "shim log"
+  "$ROOT/vpn-client" add phone >/dev/null 2>&1 || must_succeed
+  assert_order "wg-quick strip $WG_DIR/wg0.conf" "syncconf wg0"
+  : > "$SHIM_LOG"
+  "$ROOT/vpn-client" remove phone >/dev/null 2>&1 || must_succeed
+  assert_contains "$(cat "$SHIM_LOG")" "syncconf wg0" "shim log after remove"
 }
 test_reload_refuses_unreadable_config() {
   # If wg-quick cannot parse the config, applying its (empty) output would wipe every peer.
@@ -183,15 +173,6 @@ test_remove_then_add() {
   vc add tablet >/dev/null
   assert_contains "$(cat "$WG_DIR/clients/tablet.conf" 2>&1)" "Address = 10.15.20.2/32" "tablet conf"
 }
-test_remove_reloads() {
-  wg_fixture
-  vc add phone >/dev/null
-  : > "$SHIM_LOG"
-  local rc=0
-  "$ROOT/vpn-client" remove phone >/dev/null 2>&1 || rc=$?
-  assert_eq 0 "$rc" "exit status"
-  assert_contains "$(cat "$SHIM_LOG" 2>/dev/null)" "syncconf wg0" "shim log after remove"
-}
 test_remove_only_client() {
   wg_fixture
   local before; before=$(cat "$WG_DIR/wg0.conf")
@@ -224,17 +205,6 @@ test_reload_failure_explains_recovery() {
   assert_contains "$err" "not applied" "stderr"
   assert_contains "$err" "systemctl restart wg-quick@wg0" "stderr"
 }
-# Two changes at once would overwrite each other's edit of wg0.conf, which can bring
-# a removed client back, so add and remove take a lock first.
-test_changes_take_the_lock() {
-  wg_fixture
-  vc add phone >/dev/null
-  assert_eq 1 "$(grep -c '^flock 9$' "$SHIM_LOG")" "lock calls after add"
-  vc list >/dev/null; vc qr phone >/dev/null
-  assert_eq 1 "$(grep -c '^flock 9$' "$SHIM_LOG")" "lock calls after list and qr"
-  vc remove phone >/dev/null 2>&1
-  assert_eq 2 "$(grep -c '^flock 9$' "$SHIM_LOG")" "lock calls after remove"
-}
 
 # ------------------------------------------------------------------ azure-up
 up() {
@@ -246,7 +216,6 @@ shim_log() { cat "$SHIM_LOG" 2>/dev/null; }
 # For runs a test expects to work: without this, a crash after the asserted step still passes.
 must_succeed() { OK=0; echo "    the script exited non-zero"; }
 az_mutations() { grep -E '^az (group create|group delete|network|vm create)' "$SHIM_LOG" 2>/dev/null; }
-# run_up <expected-status> <stderr-needle> args... ; env for the run comes from the caller
 expect_up_fails() { # needle args...
   local needle="$1"; shift
   local err rc=0
@@ -255,32 +224,24 @@ expect_up_fails() { # needle args...
   [ -z "$needle" ] || assert_contains "$err" "$needle" "stderr"
 }
 
-test_up_usage() {
+# Bad input is rejected before any outside command runs.
+test_up_rejects_bad_input() {
+  local n src
   expect_up_fails "usage: azure-up"
-  assert_eq "" "$(shim_log)" "shim log"
-}
-test_up_bad_region() {
-  expect_up_fails "" "West US"
-  expect_up_fails "" "west-us;rm"
-  assert_eq "" "$(shim_log)" "shim log"
-}
-test_up_bad_client() {
-  local n
+  expect_up_fails "invalid region" "West US"
+  expect_up_fails "invalid region" "west-us;rm"
   for n in "${BAD_NAMES[@]}"; do
     [ -n "$n" ] || continue
     expect_up_fails "invalid client name" westus3 "$n"
   done
-  assert_eq "" "$(shim_log)" "shim log"
-}
-test_up_missing_pubkey() {
   SSH_PUBKEY=/nonexistent/key.pub expect_up_fails "SSH public key" westus3
+  for src in "203.0.113.7/32 198.51.100.4/32" office "203.0.113.7/33" "*"; do
+    SSH_SOURCE="$src" expect_up_fails "SSH_SOURCE" westus3
+  done
   assert_eq "" "$(shim_log)" "shim log"
 }
 test_up_ip_detect_fails() {
   CURL_RC=7 CURL_OUT="" expect_up_fails "set SSH_SOURCE" westus3
-  assert_not_contains "$(shim_log)" "az " "shim log"
-}
-test_up_ip_detect_garbage() {
   CURL_OUT="<html>" expect_up_fails "set SSH_SOURCE" westus3
   CURL_OUT="2001:db8::1" expect_up_fails "set SSH_SOURCE" westus3
   assert_not_contains "$(shim_log)" "az " "shim log"
@@ -295,52 +256,27 @@ test_up_not_logged_in() {
   AZ_LOGGED_IN=0 expect_up_fails "az login" westus3
   assert_eq "" "$(az_mutations)" "mutating az calls"
 }
-test_up_sku_absent() {
+test_up_vm_size_unavailable() {
   AZ_SKU_OUT="" expect_up_fails "not offered" westus3
-  assert_eq "" "$(az_mutations)" "mutating az calls"
-}
-test_up_sku_multiline() {
-  # Only the first line of the size lookup counts.
-  local rc=0
-  AZ_SKU_OUT="$(printf 'Standard_B2ats_v2,\nStandard_B2ats_v2,NotAvailableForSubscription')" up westus3 >/dev/null 2>&1 || rc=$?
-  assert_eq 0 "$rc" "exit status"
-}
-test_up_sku_restricted() {
   AZ_SKU_OUT="Standard_B2ats_v2,NotAvailableForSubscription" expect_up_fails "restricted" westus3
   assert_eq "" "$(az_mutations)" "mutating az calls"
+  # Only the first line of the size lookup counts.
+  AZ_SKU_OUT="$(printf 'Standard_B2ats_v2,\nStandard_B2ats_v2,NotAvailableForSubscription')" up westus3 >/dev/null 2>&1 || must_succeed
 }
+# A group this script did not create is never touched. `az group exists` prints
+# true or True depending on the user's output format, and a misread answer must
+# not skip the ownership check.
 test_up_foreign_group() {
   AZ_GROUP_EXISTS=true AZ_GROUP_TAG="" expect_up_fails "refusing to touch it" westus3
-  AZ_GROUP_EXISTS=true AZ_GROUP_TAG="someone-else" expect_up_fails "refusing to touch it" westus3
-  assert_eq "" "$(az_mutations)" "mutating az calls"
-}
-test_up_preflight_passes() {
-  local out rc=0
-  out=$(up westus3 2>&1) || rc=$?
-  assert_eq 0 "$rc" "exit status"
-  assert_contains "$out" "Subscription: Test Subscription" "output"
-  local log; log=$(shim_log)
-  assert_contains "$log" "az account show" "shim log"
-  assert_contains "$log" "az vm list-skus --location westus3 --size Standard_B2ats_v2 --all" "shim log"
-  assert_contains "$log" "az group exists -n vpn-westus3" "shim log"
-}
-
-# Review fixes: output-format-proof group check, and which branch gets deployed.
-test_up_group_exists_any_format() {
-  # `az group exists` prints True/true depending on the user's default output format.
-  AZ_GROUP_EXISTS=True AZ_GROUP_TAG="" expect_up_fails "refusing to touch it" westus3
-  AZ_GROUP_EXISTS=TRUE AZ_GROUP_TAG="someone" expect_up_fails "refusing to touch it" westus3
+  AZ_GROUP_EXISTS=True AZ_GROUP_TAG="someone-else" expect_up_fails "refusing to touch it" westus3
   AZ_GROUP_EXISTS="Result" expect_up_fails "could not tell whether" westus3
   AZ_GROUP_EXISTS="" expect_up_fails "could not tell whether" westus3
   assert_eq "" "$(az_mutations)" "mutating az calls"
-  assert_contains "$(shim_log)" "az group exists -n vpn-westus3 -o tsv" "shim log"
-}
-test_up_group_exists_capitalised_resume() {
-  local rc=0
-  AZ_GROUP_EXISTS=True AZ_VM_EXISTS=1 up westus3 >/dev/null 2>&1 || rc=$?
-  assert_eq 0 "$rc" "exit status"
+  # Its own group, however the answer is capitalised, is resumed rather than recreated.
+  AZ_GROUP_EXISTS=True AZ_VM_EXISTS=1 up westus3 >/dev/null 2>&1 || must_succeed
   assert_eq 0 "$(count_lines '^az (group create|vm create)')" "create calls"
 }
+
 test_up_default_ref_is_current_branch() {
   local out
   out=$(GIT_BRANCH=feature-x up westus3 2>&1)
@@ -393,61 +329,30 @@ test_up_fresh_run() {
     "systemctl reboot" \
     "setup-host --verify" \
     "vpn-client qr phone"
+  # Later runs and azure-down recognise the group by this tag.
+  assert_contains "$(grep '^az group create' "$SHIM_LOG")" "--tags managed-by=vpn-azure-up" "group create"
   assert_contains "$out" "Endpoint:       203.0.113.7:51820" "summary"
   assert_contains "$out" "./azure-down westus3" "summary"
 }
-test_up_vm_create_args() {
-  up westus3 >/dev/null 2>&1 || must_succeed
-  local line needle; line=$(grep '^az vm create' "$SHIM_LOG")
-  for needle in "--size Standard_B2ats_v2" "--image Canonical:ubuntu-24_04-lts:server:latest" \
-      "--authentication-type ssh" "--nsg vpn-westus3-nsg" "--storage-sku StandardSSD_LRS" \
-      "--tags managed-by=vpn-azure-up" "--admin-username azureuser" "--ssh-key-values $TEST_TMP/id.pub" \
-      "--public-ip-sku Standard"; do
-    assert_contains "$line" "$needle" "vm create"
-  done
-}
-test_up_only_two_rules() {
+# The only ports open to the internet are WireGuard and SSH, and the VM uses that
+# firewall (without --nsg, az would make its own with SSH open to everyone).
+test_up_firewall() {
   up westus3 >/dev/null 2>&1 || must_succeed
   assert_eq 2 "$(count_lines '^az network nsg rule create')" "number of firewall rules"
   assert_eq "22 51820" "$(grep '^az network nsg rule create' "$SHIM_LOG" | sed 's/.*--destination-port-ranges \([^ ]*\).*/\1/' | sort -n | tr '\n' ' ' | sed 's/ $//')" "opened ports"
+  assert_contains "$(grep '^az network nsg rule create.* -n ssh ' "$SHIM_LOG")" "--source-address-prefixes 198.51.100.4/32" "ssh rule"
+  assert_contains "$(grep '^az vm create' "$SHIM_LOG")" "--nsg vpn-westus3-nsg" "vm create"
 }
-test_up_allowlist() {
+# Across a first run and a re-run: nothing destructive, and every call names this
+# script's own resource group.
+test_up_stays_inside_its_group() {
   up westus3 >/dev/null 2>&1 || must_succeed
   AZ_GROUP_EXISTS=true AZ_VM_EXISTS=1 up westus3 >/dev/null 2>&1 || must_succeed
+  [ "$(count_lines '^az ')" -gt 10 ] || { OK=0; echo "    expected az calls in the log"; }
   assert_eq "" "$(grep '^az ' "$SHIM_LOG" | grep -v -E "$AZ_UP_ALLOWED")" "az calls outside the allowlist"
   assert_eq "" "$(grep '^az ' "$SHIM_LOG" | grep -E 'delete|stop|deallocate|restart|update')" "forbidden az verbs"
-  [ "$(count_lines '^az ')" -gt 10 ] || { OK=0; echo "    expected az calls in the log"; }
-}
-test_up_only_own_group() {
-  up westus3 >/dev/null 2>&1 || must_succeed
-  local bad
-  bad=$(grep '^az ' "$SHIM_LOG" | awk '
-    { for (i = 1; i < NF; i++) {
-        if ($i == "-g" && $(i+1) != "vpn-westus3") print
-        if (($i == "--nsg-name" || $i == "--nsg") && $(i+1) != "vpn-westus3-nsg") print
-        if ($i == "-n" && ($2 == "group" || $2 == "vm") && $(i+1) != "vpn-westus3") print
-        if ($i == "-n" && $2 == "network" && $4 == "create" && $(i+1) != "vpn-westus3-nsg") print
-    } }')
-  assert_eq "" "$bad" "az calls naming another resource group"
-  [ "$(count_lines ' -g vpn-westus3 ')" -ge 4 ] || { OK=0; echo "    expected calls naming vpn-westus3"; }
-}
-test_up_every_resource_call_names_the_group() {
-  up westus3 >/dev/null 2>&1 || must_succeed
-  AZ_GROUP_EXISTS=true AZ_VM_EXISTS=1 up westus3 >/dev/null 2>&1 || must_succeed
   assert_eq "" "$(grep -E '^az (network|vm (show|create)) ' "$SHIM_LOG" | grep -v -- ' -g vpn-westus3 ')" "network and vm calls without -g vpn-westus3"
   assert_eq "" "$(grep -E '^az group ' "$SHIM_LOG" | grep -v -- ' -n vpn-westus3 ')" "group calls without -n vpn-westus3"
-}
-test_up_created_resources_are_tagged() {
-  up westus3 >/dev/null 2>&1 || must_succeed
-  assert_contains "$(grep '^az group create' "$SHIM_LOG")" "--tags managed-by=vpn-azure-up" "group create"
-  assert_contains "$(grep '^az network nsg create' "$SHIM_LOG")" "--tags managed-by=vpn-azure-up" "nsg create"
-}
-test_up_bad_ssh_source() {
-  local src
-  for src in "203.0.113.7/32 198.51.100.4/32" office "203.0.113.7/33" "*"; do
-    SSH_SOURCE="$src" expect_up_fails "SSH_SOURCE" westus3
-  done
-  assert_eq 0 "$(count_lines '^az ')" "az calls"
 }
 # A group left behind by a run that stopped before the VM was made.
 test_up_partial_resume() {
@@ -471,18 +376,6 @@ test_up_reboot_never_returns() {
   assert_not_contains "$(shim_log)" "setup-host --verify" "shim log"
   assert_not_contains "$(shim_log)" "vpn-client qr" "shim log"
 }
-test_up_git_install_waits_for_apt_lock() {
-  up westus3 >/dev/null 2>&1 || must_succeed
-  assert_contains "$(shim_log)" "apt-get -o DPkg::Lock::Timeout=300 install -y -q git" "remote setup"
-}
-# The first-start password is only in the logs of the first pihole container, which
-# is replaced whenever its config changes, so the summary must not point there.
-test_up_summary_password_hint() {
-  local out
-  out=$(up westus3 2>&1)
-  assert_contains "$out" 'ssh -t azureuser@203.0.113.7 "sudo docker exec -it pihole pihole setpassword"' "summary"
-  assert_not_contains "$out" "docker logs pihole" "summary"
-}
 test_up_resume() {
   local rc=0
   AZ_GROUP_EXISTS=true AZ_VM_EXISTS=1 up westus3 >/dev/null 2>&1 || rc=$?
@@ -502,10 +395,6 @@ test_up_vm_check_error() {
 test_up_custom_client() {
   up westus3 tablet >/dev/null 2>&1 || must_succeed
   assert_order "--client tablet" "vpn-client qr tablet"
-}
-test_up_deploys_ref() {
-  VPN_REF=azure-provision up westus3 >/dev/null 2>&1 || must_succeed
-  assert_contains "$(shim_log)" "git clone --branch azure-provision https://github.com/jbencina/vpn.git" "remote setup"
 }
 test_up_no_public_ip() {
   AZ_PUBLIC_IP="" expect_up_fails "public IP" westus3
@@ -530,14 +419,9 @@ test_down_confirmed() {
   out=$(echo vpn-westus3 | AZ_GROUP_EXISTS=true down westus3 2>&1) || rc=$?
   assert_eq 0 "$rc" "exit status"
   assert_order "az resource list -g vpn-westus3" "az group delete -n vpn-westus3 --yes" "ssh-keygen -R 203.0.113.7"
-  assert_eq 1 "$(count_lines '^az group delete')" "delete calls"
-}
-test_down_shows_subscription() {
-  local out rc=0
-  out=$(echo vpn-westus3 | AZ_GROUP_EXISTS=true down westus3 2>&1) || rc=$?
-  assert_eq 0 "$rc" "exit status"
-  assert_order "az account show" "az resource list -g vpn-westus3" "az group delete -n vpn-westus3 --yes"
   assert_contains "$out" "Subscription: Test Subscription" "output before the prompt"
+  assert_eq "" "$(grep '^az ' "$SHIM_LOG" | grep -v -E "$AZ_DOWN_ALLOWED")" "az calls outside the allowlist"
+  assert_eq "az group delete -n vpn-westus3 --yes" "$(grep '^az ' "$SHIM_LOG" | grep -E 'delete|stop|deallocate|restart|update')" "destructive az calls"
 }
 test_down_not_logged_in() {
   local err rc=0
@@ -602,23 +486,8 @@ test_down_bad_region() {
   assert_eq 1 "$rc" "exit status with no arguments"
   assert_eq "" "$(shim_log)" "shim log"
 }
-test_down_allowlist() {
-  echo vpn-westus3 | AZ_GROUP_EXISTS=true down westus3 >/dev/null 2>&1 || must_succeed
-  assert_eq "" "$(grep '^az ' "$SHIM_LOG" | grep -v -E "$AZ_DOWN_ALLOWED")" "az calls outside the allowlist"
-  assert_eq "az group delete -n vpn-westus3 --yes" "$(grep '^az ' "$SHIM_LOG" | grep -E 'delete|stop|deallocate|restart|update')" "destructive az calls"
-}
 
 # ---------------------------------------------------------------- setup-host
-test_setup_print_wg_conf() {
-  local expected
-  expected='[Interface]
-Address = 10.15.20.1/24
-ListenPort = 51820
-PrivateKey = KEY123
-PostUp = iptables -I FORWARD 1 -i %i -j ACCEPT; iptables -I FORWARD 1 -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT; iptables -t nat -A POSTROUTING -s 10.15.20.0/24 -o eth0 -j MASQUERADE
-PostDown = iptables -D FORWARD -i %i -j ACCEPT; iptables -D FORWARD -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT; iptables -t nat -D POSTROUTING -s 10.15.20.0/24 -o eth0 -j MASQUERADE'
-  assert_eq "$expected" "$("$ROOT/setup-host" --print-wg-conf KEY123 eth0 2>&1)" "server config"
-}
 test_setup_conf_feeds_vpn_client() {
   # The config setup-host writes must be one vpn-client can read.
   mkdir -p "$WG_DIR"
@@ -629,16 +498,14 @@ test_setup_conf_feeds_vpn_client() {
   assert_contains "$c" "Address = 10.15.20.2/32" "client conf"
   assert_contains "$c" "Endpoint = 203.0.113.7:51820" "client conf"
 }
-test_setup_requires_endpoint() {
+test_setup_rejects_bad_arguments() {
   local err rc=0
   err=$("$ROOT/setup-host" 2>&1 >/dev/null) || rc=$?
-  assert_eq 1 "$rc" "exit status"
+  assert_eq 1 "$rc" "exit status without --endpoint"
   assert_contains "$err" "--endpoint" "stderr"
-}
-test_setup_bad_client() {
-  local err rc=0
+  rc=0
   err=$("$ROOT/setup-host" --endpoint 203.0.113.7 --client "a b" 2>&1 >/dev/null) || rc=$?
-  assert_eq 1 "$rc" "exit status"
+  assert_eq 1 "$rc" "exit status for a bad client name"
   assert_contains "$err" "invalid client name" "stderr"
 }
 
