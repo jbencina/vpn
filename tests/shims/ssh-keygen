@@ -1,0 +1,3 @@
+#!/bin/bash
+# Fake ssh-keygen so tests never edit the real known_hosts file.
+echo "ssh-keygen $*" >> "${SHIM_LOG:-/dev/null}"

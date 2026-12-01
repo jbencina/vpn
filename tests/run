@@ -259,6 +259,108 @@ test_up_preflight_passes() {
   assert_contains "$log" "az group exists -n vpn-westus3" "shim log"
 }
 
+# ------------------------------------------------- azure-up: provisioning
+AZ_UP_ALLOWED='^az (account show|vm list-skus|group exists|group show|group create|network nsg create|network nsg rule create|vm show|vm create)( |$)'
+assert_order() { # needles... must each appear in the shim log, in this order
+  local last=0 n needle
+  for needle in "$@"; do
+    n=$(grep -n -F -- "$needle" "$SHIM_LOG" | head -1 | cut -d: -f1)
+    if [ -z "$n" ]; then OK=0; printf '    shim log: missing "%s"\n' "$needle"; return; fi
+    if [ "$n" -lt "$last" ]; then OK=0; printf '    shim log: "%s" came too early\n' "$needle"; fi
+    last=$n
+  done
+}
+count_lines() { grep -c -E -- "$1" "$SHIM_LOG" 2>/dev/null || true; }
+
+test_up_fresh_run() {
+  local out rc=0
+  out=$(up westus3 2>&1) || rc=$?
+  assert_eq 0 "$rc" "exit status"
+  assert_order \
+    "az group create -n vpn-westus3 -l westus3" \
+    "az network nsg create" \
+    "--protocol Udp --source-address-prefixes * --destination-port-ranges 51820" \
+    "--protocol Tcp --source-address-prefixes 198.51.100.4/32 --destination-port-ranges 22" \
+    "az vm create" \
+    "setup-host --endpoint 203.0.113.7 --client phone" \
+    "systemctl reboot" \
+    "setup-host --verify" \
+    "vpn-client qr phone"
+  assert_contains "$out" "Endpoint:       203.0.113.7:51820" "summary"
+  assert_contains "$out" "./azure-down westus3" "summary"
+}
+test_up_vm_create_args() {
+  up westus3 >/dev/null 2>&1
+  local line needle; line=$(grep '^az vm create' "$SHIM_LOG")
+  for needle in "--size Standard_B2ats_v2" "--image Canonical:ubuntu-24_04-lts:server:latest" \
+      "--authentication-type ssh" "--nsg vpn-westus3-nsg" "--storage-sku StandardSSD_LRS" \
+      "--tags managed-by=vpn-azure-up" "--admin-username azureuser" "--ssh-key-values $TEST_TMP/id.pub" \
+      "--public-ip-sku Standard"; do
+    assert_contains "$line" "$needle" "vm create"
+  done
+}
+test_up_only_two_rules() {
+  up westus3 >/dev/null 2>&1
+  assert_eq 2 "$(count_lines '^az network nsg rule create')" "number of firewall rules"
+  assert_eq "22 51820" "$(grep '^az network nsg rule create' "$SHIM_LOG" | sed 's/.*--destination-port-ranges \([^ ]*\).*/\1/' | sort -n | tr '\n' ' ' | sed 's/ $//')" "opened ports"
+}
+test_up_allowlist() {
+  up westus3 >/dev/null 2>&1
+  AZ_GROUP_EXISTS=true AZ_VM_EXISTS=1 up westus3 >/dev/null 2>&1
+  assert_eq "" "$(grep '^az ' "$SHIM_LOG" | grep -v -E "$AZ_UP_ALLOWED")" "az calls outside the allowlist"
+  assert_eq "" "$(grep '^az ' "$SHIM_LOG" | grep -E 'delete|stop|deallocate|restart|update')" "forbidden az verbs"
+  [ "$(count_lines '^az ')" -gt 10 ] || { OK=0; echo "    expected az calls in the log"; }
+}
+test_up_only_own_group() {
+  up westus3 >/dev/null 2>&1
+  local bad
+  bad=$(grep '^az ' "$SHIM_LOG" | awk '
+    { for (i = 1; i < NF; i++) {
+        if ($i == "-g" && $(i+1) != "vpn-westus3") print
+        if (($i == "--nsg-name" || $i == "--nsg") && $(i+1) != "vpn-westus3-nsg") print
+        if ($i == "-n" && ($2 == "group" || $2 == "vm") && $(i+1) != "vpn-westus3") print
+        if ($i == "-n" && $2 == "network" && $4 == "create" && $(i+1) != "vpn-westus3-nsg") print
+    } }')
+  assert_eq "" "$bad" "az calls naming another resource group"
+  [ "$(count_lines ' -g vpn-westus3 ')" -ge 4 ] || { OK=0; echo "    expected calls naming vpn-westus3"; }
+}
+test_up_resume() {
+  local rc=0
+  AZ_GROUP_EXISTS=true AZ_VM_EXISTS=1 up westus3 >/dev/null 2>&1 || rc=$?
+  assert_eq 0 "$rc" "exit status"
+  assert_eq 0 "$(count_lines '^az group create')" "group create calls"
+  assert_eq 0 "$(count_lines '^az network nsg create')" "nsg create calls"
+  assert_eq 0 "$(count_lines '^az vm create')" "vm create calls"
+  assert_eq 1 "$(count_lines '^az network nsg rule create')" "rule create calls"
+  assert_contains "$(grep '^az network nsg rule create' "$SHIM_LOG")" " -n ssh " "the re-applied rule"
+  assert_eq 0 "$(count_lines '^ssh-keygen')" "known_hosts edits"
+  assert_order "setup-host --endpoint 203.0.113.7 --client phone" "systemctl reboot" "setup-host --verify" "vpn-client qr phone"
+}
+test_up_vm_check_error() {
+  AZ_GROUP_EXISTS=true AZ_VM_SHOW_RC=1 expect_up_fails "could not check" westus3
+  assert_eq "" "$(az_mutations)" "mutating az calls"
+}
+test_up_custom_client() {
+  up westus3 tablet >/dev/null 2>&1
+  assert_order "--client tablet" "vpn-client qr tablet"
+}
+test_up_deploys_ref() {
+  VPN_REF=azure-provision up westus3 >/dev/null 2>&1
+  assert_contains "$(shim_log)" "git clone --branch azure-provision https://github.com/jbencina/vpn.git" "remote setup"
+}
+test_up_no_public_ip() {
+  AZ_PUBLIC_IP="" expect_up_fails "public IP" westus3
+  assert_eq 0 "$(count_lines '^ssh ')" "ssh calls"
+}
+test_up_ssh_never_up() {
+  SSH_RC=255 expect_up_fails "did not come up" westus3
+  assert_not_contains "$(shim_log)" "setup-host" "shim log"
+}
+test_up_verify_fails() {
+  SSH_FAIL_MATCH="--verify" expect_up_fails "health check failed" westus3
+  assert_not_contains "$(shim_log)" "vpn-client qr" "shim log"
+}
+
 # -------------------------------------------------------------------- syntax
 test_syntax() {
   local f out

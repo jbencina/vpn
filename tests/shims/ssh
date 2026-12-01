@@ -1,0 +1,10 @@
+#!/bin/bash
+# Fake ssh for tests: logs the call and never opens a connection.
+echo "ssh $*" >> "${SHIM_LOG:-/dev/null}"
+case "$*" in
+  *boot_id*) echo "boot-$(wc -l < "$SHIM_LOG" | tr -d ' ')" ;; # differs on every call, like a reboot
+esac
+if [ -n "${SSH_FAIL_MATCH:-}" ]; then
+  case "$*" in *"$SSH_FAIL_MATCH"*) exit 1 ;; esac
+fi
+exit "${SSH_RC:-0}"
