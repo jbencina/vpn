@@ -34,9 +34,13 @@ conf_value() { # key -> value of the first "<key> = <value>" line
 has_client() { grep -qxF "# client: $1" "$CONF"; }
 
 # Apply wg0.conf to the running interface without dropping connected clients.
+# Never apply an empty config: that would remove every client from the interface.
 reload() {
+  local stripped
   [ "${VPN_CLIENT_NO_RELOAD:-0}" = 1 ] && return 0
-  wg syncconf wg0 <(wg-quick strip wg0)
+  stripped=$(wg-quick strip "$CONF") && [ -n "$stripped" ] ||
+    die "$CONF was saved but not applied: wg-quick could not read it. Fix it, then run: systemctl restart wg-quick@wg0"
+  wg syncconf wg0 <(printf '%s\n' "$stripped")
 }
 
 cmd_add() {

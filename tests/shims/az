@@ -23,5 +23,7 @@ case "${1:-} ${2:-}" in
       *)
         [ "${AZ_VM_EXISTS:-0}" = 1 ] || { echo "ERROR: (ResourceNotFound) The Resource was not found." >&2; exit "${AZ_VM_SHOW_RC:-3}"; } ;;
     esac ;;
+  "group create"|"network nsg"|"vm create"|"resource list"|"group delete") ;;
+  *) echo "fake az: unexpected command: az $*" >&2; exit 2 ;;
 esac
 exit 0

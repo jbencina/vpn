@@ -67,11 +67,11 @@ install_packages() {
 ensure_swap() {
   [ -z "$(swapon --show --noheadings)" ] || return 0
   step "Adding a 1 GB swap file"
-  if [ ! -f /swapfile ]; then
-    sudo fallocate -l 1G /swapfile
-    sudo chmod 600 /swapfile
-    sudo mkswap /swapfile > /dev/null
-  fi
+  # No swap is active, so any /swapfile here is left over from an interrupted run.
+  sudo rm -f /swapfile
+  sudo fallocate -l 1G /swapfile
+  sudo chmod 600 /swapfile
+  sudo mkswap /swapfile > /dev/null
   sudo swapon /swapfile
   grep -q '^/swapfile ' /etc/fstab ||
     echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab > /dev/null
@@ -114,8 +114,9 @@ start_stack() {
   step "Building and starting Pi-hole and dnscrypt-proxy"
   (cd "$REPO_DIR" && sudo docker compose up -d --build)
   local i=0
+  # grep reads to the end (no -q) so the command feeding it is never cut off mid-write.
   until sudo docker exec pihole dig +short +time=2 +tries=1 @127.0.0.1 example.com 2> /dev/null |
-    grep -qE '^[0-9]+\.'; do
+    grep -E '^[0-9]+\.' > /dev/null; do
     i=$((i + 1))
     [ "$i" -lt 60 ] || die "Pi-hole is not answering DNS queries; check: sudo docker compose logs"
     sleep 3
@@ -126,7 +127,7 @@ setup_wireguard() { # endpoint
   local iface priv
   if ! sudo test -f "$WG_DIR/wg0.conf"; then
     step "Creating the WireGuard server"
-    iface=$(ip -o -4 route show to default | awk '{print $5; exit}')
+    iface=$(ip -o -4 route show to default | awk 'NR == 1 { print $5 }')
     [ -n "$iface" ] || die "could not find the default network interface"
     sudo install -d -m 700 "$WG_DIR"
     priv=$(wg genkey)
@@ -166,9 +167,9 @@ run_checks() {
   container_running() { [ "$(sudo docker inspect -f '{{.State.Running}}' "$1")" = true ]; }
   wireguard_up() { systemctl is-active --quiet wg-quick@wg0 && sudo wg show wg0; }
   forwarding_on() { [ "$(sysctl -n net.ipv4.ip_forward)" = 1 ]; }
-  forward_rule() { sudo iptables -S FORWARD | grep -qE -- '-i wg0 .*-j ACCEPT'; }
-  nat_rule() { sudo iptables -t nat -S POSTROUTING | grep -F -- "-s $WG_NET.0/24 " | grep -qF -- "-j MASQUERADE"; }
-  tunnel_dns() { dig +short +time=3 +tries=2 "@$WG_NET.1" example.com | grep -qE '^[0-9]+\.'; }
+  forward_rule() { sudo iptables -S FORWARD | grep -E -- '-i wg0 .*-j ACCEPT'; }
+  nat_rule() { sudo iptables -t nat -S POSTROUTING | grep -F -- "-s $WG_NET.0/24 " | grep -F -- "-j MASQUERADE"; }
+  tunnel_dns() { dig +short +time=3 +tries=2 "@$WG_NET.1" example.com | grep -E '^[0-9]+\.'; }
 
   check "Docker is running" systemctl is-active --quiet docker
   check "pihole container is running" container_running pihole

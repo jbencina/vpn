@@ -106,7 +106,18 @@ test_add_subnet_full() {
 test_add_reloads() {
   wg_fixture
   "$ROOT/vpn-client" add phone >/dev/null
-  assert_contains "$(cat "$SHIM_LOG" 2>/dev/null)" "syncconf wg0" "shim log"
+  local log; log=$(cat "$SHIM_LOG" 2>/dev/null)
+  assert_contains "$log" "wg-quick strip $WG_DIR/wg0.conf" "shim log"
+  assert_contains "$log" "syncconf wg0" "shim log"
+}
+test_reload_refuses_unreadable_config() {
+  # If wg-quick cannot parse the config, applying its (empty) output would wipe every peer.
+  wg_fixture
+  local err rc=0
+  err=$(WG_QUICK_FAIL=1 "$ROOT/vpn-client" add phone 2>&1 >/dev/null) || rc=$?
+  assert_eq 1 "$rc" "exit status"
+  assert_not_contains "$(cat "$SHIM_LOG" 2>/dev/null)" "syncconf" "shim log"
+  assert_contains "$err" "not applied" "stderr"
 }
 test_qr() {
   wg_fixture
@@ -239,6 +250,12 @@ test_up_sku_absent() {
   AZ_SKU_OUT="" expect_up_fails "not offered" westus3
   assert_eq "" "$(az_mutations)" "mutating az calls"
 }
+test_up_sku_multiline() {
+  # Only the first line of the size lookup counts.
+  local rc=0
+  AZ_SKU_OUT="$(printf 'Standard_B2ats_v2,\nStandard_B2ats_v2,NotAvailableForSubscription')" up westus3 >/dev/null 2>&1 || rc=$?
+  assert_eq 0 "$rc" "exit status"
+}
 test_up_sku_restricted() {
   AZ_SKU_OUT="Standard_B2ats_v2,NotAvailableForSubscription" expect_up_fails "restricted" westus3
   assert_eq "" "$(az_mutations)" "mutating az calls"
@@ -279,6 +296,8 @@ test_up_default_ref_is_current_branch() {
   local out
   out=$(GIT_BRANCH=feature-x up westus3 2>&1)
   assert_contains "$(shim_log)" "git clone --branch feature-x https://github.com/jbencina/vpn.git" "remote setup"
+  assert_contains "$(shim_log)" "git ls-remote --heads https://github.com/jbencina/vpn.git refs/heads/feature-x" "branch check"
+  assert_contains "$(shim_log)" "git -C ~/vpn checkout -B feature-x FETCH_HEAD" "resume path"
   assert_contains "$out" "Deploying:    feature-x" "output"
 }
 test_up_detached_head_deploys_master() {

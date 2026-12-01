@@ -114,11 +114,13 @@ preflight() {
 }
 
 ssh_vm() { ssh "${SSH_OPTS[@]}" "$ADMIN_USER@$ip" "$@"; }
+# Same, but never stops to ask for a passphrase or password; used while polling.
+ssh_vm_quiet() { ssh "${SSH_OPTS[@]}" -o BatchMode=yes "$ADMIN_USER@$ip" "$@"; }
 
 wait_for_ssh() {
   local i=0 err=""
   while [ "$i" -lt "$SSH_WAIT_TRIES" ]; do
-    if err=$(ssh_vm -o BatchMode=yes true 2>&1 >/dev/null); then
+    if err=$(ssh_vm_quiet true 2>&1 >/dev/null); then
       return 0
     fi
     i=$((i + 1))
@@ -133,7 +135,7 @@ reboot_vm() {
   before=$(ssh_vm cat /proc/sys/kernel/random/boot_id) || die "lost SSH to $ip before the reboot"
   ssh_vm 'sudo systemctl reboot' || true
   while [ "$i" -lt "$SSH_WAIT_TRIES" ]; do
-    now=$(ssh_vm -o BatchMode=yes cat /proc/sys/kernel/random/boot_id 2>/dev/null) || now=""
+    now=$(ssh_vm_quiet cat /proc/sys/kernel/random/boot_id 2>/dev/null) || now=""
     if [ -n "$now" ] && [ "$now" != "$before" ]; then
       return 0
     fi
@@ -200,11 +202,10 @@ provision() {
   repo=$(printf '%q' "$REPO_URL")
   ssh_vm "set -e
 cloud-init status --wait >/dev/null 2>&1 || true
-command -v git >/dev/null || sudo apt-get install -y git
+command -v git >/dev/null || { sudo apt-get update -q && sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -q git; }
 if [ -d ~/vpn/.git ]; then
   git -C ~/vpn fetch origin $ref
-  git -C ~/vpn checkout $ref
-  git -C ~/vpn pull --ff-only origin $ref
+  git -C ~/vpn checkout -B $ref FETCH_HEAD
 else
   git clone --branch $ref $repo ~/vpn
 fi

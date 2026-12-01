@@ -1,2 +1,6 @@
 #!/bin/bash
+# Fake wg-quick: `strip <conf>` prints the config, like the real one, unless told to fail.
 echo "wg-quick $*" >> "${SHIM_LOG:-/dev/null}"
+[ "${WG_QUICK_FAIL:-0}" = 1 ] && { echo "wg-quick: config error" >&2; exit 1; }
+[ "${1:-}" = strip ] && [ -r "${2:-}" ] && cat "$2"
+exit 0
