@@ -415,6 +415,40 @@ test_down_allowlist() {
   assert_eq "az group delete -n vpn-westus3 --yes" "$(grep '^az ' "$SHIM_LOG" | grep -E 'delete|stop|deallocate|restart|update')" "destructive az calls"
 }
 
+# ---------------------------------------------------------------- setup-host
+test_setup_print_wg_conf() {
+  local expected
+  expected='[Interface]
+Address = 10.15.20.1/24
+ListenPort = 51820
+PrivateKey = KEY123
+PostUp = iptables -I FORWARD 1 -i %i -j ACCEPT; iptables -I FORWARD 1 -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT; iptables -t nat -A POSTROUTING -s 10.15.20.0/24 -o eth0 -j MASQUERADE
+PostDown = iptables -D FORWARD -i %i -j ACCEPT; iptables -D FORWARD -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT; iptables -t nat -D POSTROUTING -s 10.15.20.0/24 -o eth0 -j MASQUERADE'
+  assert_eq "$expected" "$("$ROOT/setup-host" --print-wg-conf KEY123 eth0 2>&1)" "server config"
+}
+test_setup_conf_feeds_vpn_client() {
+  # The config setup-host writes must be one vpn-client can read.
+  mkdir -p "$WG_DIR"
+  "$ROOT/setup-host" --print-wg-conf KEY123 eth0 > "$WG_DIR/wg0.conf" 2>/dev/null
+  echo SERVERPUB > "$WG_DIR/server.pub"; echo 203.0.113.7 > "$WG_DIR/endpoint"
+  vc add phone >/dev/null 2>&1
+  local c; c=$(cat "$WG_DIR/clients/phone.conf" 2>&1)
+  assert_contains "$c" "Address = 10.15.20.2/32" "client conf"
+  assert_contains "$c" "Endpoint = 203.0.113.7:51820" "client conf"
+}
+test_setup_requires_endpoint() {
+  local err rc=0
+  err=$("$ROOT/setup-host" 2>&1 >/dev/null) || rc=$?
+  assert_eq 1 "$rc" "exit status"
+  assert_contains "$err" "--endpoint" "stderr"
+}
+test_setup_bad_client() {
+  local err rc=0
+  err=$("$ROOT/setup-host" --endpoint 203.0.113.7 --client "a b" 2>&1 >/dev/null) || rc=$?
+  assert_eq 1 "$rc" "exit status"
+  assert_contains "$err" "invalid client name" "stderr"
+}
+
 # -------------------------------------------------------------------- syntax
 test_syntax() {
   local f out

@@ -1,0 +1,230 @@
+#!/bin/bash
+# Turn a fresh Ubuntu 24.04 host into the VPN server: Docker, the Pi-hole +
+# dnscrypt-proxy stack from this repo, and a WireGuard server with one client.
+# Run from a clone of this repo, as a normal user who can sudo:
+#
+#   ./setup-host --endpoint <public-ip-or-hostname> [--client <name>]
+#   ./setup-host --verify        health check; exits 1 if anything is broken
+#
+# Safe to run again: steps that are already done are skipped.
+set -euo pipefail
+
+WG_DIR=/etc/wireguard
+WG_NET=10.15.20
+WG_PORT=51820
+CLIENT_NAME_RE='^[a-zA-Z0-9][a-zA-Z0-9_-]{0,14}$'
+REPO_DIR=$(cd "$(dirname "$0")" && pwd)
+
+die() { echo "error: $*" >&2; exit 1; }
+step() { echo; echo "==> $*"; }
+
+usage() {
+  echo "usage: setup-host --endpoint <public-ip-or-hostname> [--client <name>]" >&2
+  echo "       setup-host --verify" >&2
+  exit 1
+}
+
+# The WireGuard server config. The forwarding rules are added when the interface
+# comes up, so they work whether Docker (which sets the FORWARD policy to DROP)
+# starts before or after WireGuard.
+print_wg_conf() { # private-key egress-interface
+  cat <<EOF
+[Interface]
+Address = $WG_NET.1/24
+ListenPort = $WG_PORT
+PrivateKey = $1
+PostUp = iptables -I FORWARD 1 -i %i -j ACCEPT; iptables -I FORWARD 1 -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT; iptables -t nat -A POSTROUTING -s $WG_NET.0/24 -o $2 -j MASQUERADE
+PostDown = iptables -D FORWARD -i %i -j ACCEPT; iptables -D FORWARD -o %i -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT; iptables -t nat -D POSTROUTING -s $WG_NET.0/24 -o $2 -j MASQUERADE
+EOF
+}
+
+apt_get() {
+  sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a \
+    apt-get -o DPkg::Lock::Timeout=300 "$@"
+}
+
+# Write stdin to a root-only file.
+write_root_file() { sudo sh -c 'umask 077; cat > "$1"' sh "$1"; }
+
+install_packages() {
+  step "Installing packages"
+  apt_get update -q
+  apt_get install -y -q ca-certificates curl git iptables wireguard-tools qrencode dnsutils
+}
+
+# The VM has 1 GiB of RAM and dnscrypt-proxy is compiled from source.
+ensure_swap() {
+  [ -z "$(swapon --show --noheadings)" ] || return 0
+  step "Adding a 1 GB swap file"
+  if [ ! -f /swapfile ]; then
+    sudo fallocate -l 1G /swapfile
+    sudo chmod 600 /swapfile
+    sudo mkswap /swapfile > /dev/null
+  fi
+  sudo swapon /swapfile
+  grep -q '^/swapfile ' /etc/fstab ||
+    echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab > /dev/null
+}
+
+# Pi-hole needs port 53. Turn off systemd-resolved's listener there, and keep the
+# host itself on the upstream resolver so it can resolve names while Pi-hole is down.
+free_port_53() {
+  step "Freeing port 53"
+  sudo mkdir -p /etc/systemd/resolved.conf.d
+  printf '[Resolve]\nDNSStubListener=no\n' |
+    sudo tee /etc/systemd/resolved.conf.d/10-no-stub.conf > /dev/null
+  sudo ln -sf /run/systemd/resolve/resolv.conf /etc/resolv.conf
+  sudo systemctl restart systemd-resolved
+  local i=0
+  until getent hosts github.com > /dev/null; do
+    i=$((i + 1))
+    [ "$i" -lt 10 ] || die "the host cannot resolve names after reconfiguring systemd-resolved"
+    sleep 2
+  done
+}
+
+install_docker() {
+  if ! command -v docker > /dev/null; then
+    step "Installing Docker"
+    sudo install -m 0755 -d /etc/apt/keyrings
+    sudo curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+    sudo chmod a+r /etc/apt/keyrings/docker.asc
+    # shellcheck disable=SC1091
+    echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo "${UBUNTU_CODENAME:-$VERSION_CODENAME}") stable" |
+      sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+    apt_get update -q
+    apt_get install -y -q docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+  fi
+  sudo systemctl enable --now docker
+  sudo usermod -aG docker "$(id -un)"
+}
+
+start_stack() {
+  step "Building and starting Pi-hole and dnscrypt-proxy"
+  (cd "$REPO_DIR" && sudo docker compose up -d --build)
+  local i=0
+  until sudo docker exec pihole dig +short +time=2 +tries=1 @127.0.0.1 example.com 2> /dev/null |
+    grep -qE '^[0-9]+\.'; do
+    i=$((i + 1))
+    [ "$i" -lt 60 ] || die "Pi-hole is not answering DNS queries; check: sudo docker compose logs"
+    sleep 3
+  done
+}
+
+setup_wireguard() { # endpoint
+  local iface priv
+  if ! sudo test -f "$WG_DIR/wg0.conf"; then
+    step "Creating the WireGuard server"
+    iface=$(ip -o -4 route show to default | awk '{print $5; exit}')
+    [ -n "$iface" ] || die "could not find the default network interface"
+    sudo install -d -m 700 "$WG_DIR"
+    priv=$(wg genkey)
+    print_wg_conf "$priv" "$iface" | write_root_file "$WG_DIR/wg0.conf"
+  fi
+  sudo awk -F' = ' '$1 == "PrivateKey" { print $2; exit }' "$WG_DIR/wg0.conf" | wg pubkey |
+    write_root_file "$WG_DIR/server.pub"
+  echo "$1" | write_root_file "$WG_DIR/endpoint"
+
+  echo 'net.ipv4.ip_forward=1' | sudo tee /etc/sysctl.d/99-wireguard.conf > /dev/null
+  sudo sysctl -q -w net.ipv4.ip_forward=1
+  sudo systemctl enable --now wg-quick@wg0
+}
+
+add_client() { # name
+  if sudo test -f "$WG_DIR/clients/$1.conf"; then
+    echo "Client '$1' already exists"
+  else
+    step "Adding client '$1'"
+    sudo "$REPO_DIR/vpn-client" add "$1"
+  fi
+}
+
+# One line per check. Returns non-zero if any check FAILs.
+run_checks() {
+  local failed=0
+  check() { # label command...
+    local label="$1"
+    shift
+    if "$@" > /dev/null 2>&1; then
+      echo "PASS  $label"
+    else
+      echo "FAIL  $label"
+      failed=1
+    fi
+  }
+  container_running() { [ "$(sudo docker inspect -f '{{.State.Running}}' "$1")" = true ]; }
+  wireguard_up() { systemctl is-active --quiet wg-quick@wg0 && sudo wg show wg0; }
+  forwarding_on() { [ "$(sysctl -n net.ipv4.ip_forward)" = 1 ]; }
+  forward_rule() { sudo iptables -S FORWARD | grep -qE -- '-i wg0 .*-j ACCEPT'; }
+  nat_rule() { sudo iptables -t nat -S POSTROUTING | grep -qE -- "-s ${WG_NET//./\\.}\\.0/24 .*-j MASQUERADE"; }
+  tunnel_dns() { dig +short +time=3 +tries=2 "@$WG_NET.1" example.com | grep -qE '^[0-9]+\.'; }
+
+  check "Docker is running" systemctl is-active --quiet docker
+  check "pihole container is running" container_running pihole
+  check "dnscrypt-proxy container is running" container_running dnscrypt-proxy
+  check "WireGuard interface wg0 is up" wireguard_up
+  check "IP forwarding is on" forwarding_on
+  check "Forwarding rule for wg0 is present" forward_rule
+  check "NAT rule for $WG_NET.0/24 is present" nat_rule
+  check "DNS answers on the tunnel address $WG_NET.1" tunnel_dns
+  if curl -fsS -o /dev/null --max-time 5 http://127.0.0.1:8080/admin/ 2> /dev/null; then
+    echo "PASS  Pi-hole admin page answers on port 8080"
+  else
+    echo "WARN  Pi-hole admin not answering on 8080; a fresh Pi-hole may listen on 80 unless FTLCONF_webserver_port is set in docker-compose.yaml"
+  fi
+  return "$failed"
+}
+
+# Services need a moment after boot, so retry for a while before reporting failures.
+verify() {
+  local out deadline=$((SECONDS + ${VERIFY_WAIT:-180}))
+  while :; do
+    if out=$(run_checks); then
+      echo "$out"
+      return 0
+    fi
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      echo "$out"
+      return 1
+    fi
+    sleep 5
+  done
+}
+
+mode=setup
+endpoint=""
+client=phone
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --endpoint) [ $# -ge 2 ] || usage; endpoint="$2"; shift 2 ;;
+    --client) [ $# -ge 2 ] || usage; client="$2"; shift 2 ;;
+    --verify) mode=verify; shift ;;
+    --print-wg-conf) [ $# -eq 3 ] || usage; print_wg_conf "$2" "$3"; exit 0 ;;
+    *) usage ;;
+  esac
+done
+
+if [ "$mode" = setup ]; then
+  [ -n "$endpoint" ] || { echo "error: --endpoint is required" >&2; usage; }
+  [[ "$endpoint" =~ ^[a-zA-Z0-9.-]+$ ]] || die "invalid endpoint '$endpoint'"
+  [[ "$client" =~ $CLIENT_NAME_RE ]] ||
+    die "invalid client name '$client': use letters, digits, _ and -, at most 15 characters, starting with a letter or digit"
+fi
+[ "$(id -u)" -ne 0 ] || die "run as a normal user who can sudo, not as root"
+
+if [ "$mode" = verify ]; then
+  verify
+  exit $?
+fi
+
+install_packages
+ensure_swap
+free_port_53
+install_docker
+start_stack
+setup_wireguard "$endpoint"
+add_client "$client"
+step "Checking the server"
+verify || die "the server is not healthy; see the FAIL lines above"
+echo
+echo "Setup complete."
