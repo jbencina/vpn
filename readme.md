@@ -70,8 +70,69 @@ the latest upstream release:
 ./update-server
 ```
 
+## Azure quick start
+`azure-up` builds a complete VPN server in any Azure region: a VM, a firewall, this
+PiHole + dnscrypt-proxy stack, and a WireGuard server with one client.
+
+Before the first run, log in with `az login` and make sure you have an SSH key at
+`~/.ssh/id_ed25519.pub`. Then:
+```bash
+./azure-up westus3            # client is named "phone"
+./azure-up westus3 tablet     # or pick the first client's name
+```
+It takes several minutes and ends with a QR code to scan in the WireGuard app. Running the
+same command again resumes a run that stopped partway, and refreshes the SSH firewall rule
+if your address has changed.
+
+What it creates, all in a resource group named `vpn-<region>`:
+- a `Standard_B2ats_v2` VM running Ubuntu 24.04, with a static public IP
+- a firewall that allows WireGuard (UDP 51820) from anywhere and SSH (TCP 22) only from
+  the public IP you ran the script from
+
+The scripts only ever act on resource groups they created and tagged
+(`managed-by=vpn-azure-up`); they refuse any other group and never stop or change
+existing VMs.
+
+Optional environment overrides:
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `VM_SIZE` | `Standard_B2ats_v2` | VM size |
+| `SSH_PUBKEY` | `~/.ssh/id_ed25519.pub` | Public key installed on the VM |
+| `SSH_SOURCE` | your current public IPv4 | CIDR allowed to SSH in |
+| `ADMIN_USER` | `azureuser` | Admin user on the VM |
+| `VPN_REF` | `master` | Branch of this repo the VM deploys |
+| `REPO_URL` | this repo on GitHub | Repo the VM clones |
+| `IMAGE` | Ubuntu 24.04 LTS | VM image |
+
+### Clients
+Run these on the server (`ssh azureuser@<ip>`):
+```bash
+sudo ~/vpn/vpn-client add laptop      # create a client
+sudo ~/vpn/vpn-client qr laptop       # show its QR code
+sudo ~/vpn/vpn-client list            # names and tunnel addresses
+sudo ~/vpn/vpn-client remove laptop   # revoke it
+```
+Client configs are kept in `/etc/wireguard/clients/`.
+
+### Admin page and SSH
+Ports 53 and 8080 are not open to the internet. With the VPN connected, the PiHole admin
+page is at `http://10.15.20.1:8080/admin` and SSH works from anywhere as
+`ssh azureuser@10.15.20.1`.
+
+### Tear down
+```bash
+./azure-down westus3
+```
+Lists what is in `vpn-westus3`, asks you to type the group name, then deletes the group.
+
+### Tests
+`./tests/run` runs the script tests. They use fake `az` and `ssh` commands and never
+contact Azure or a server.
+
 ## WireGuard VPN
-To use PiHole ad blocking and DoH when away from your network, install
+`azure-up` sets up WireGuard for you. On a host you set up by hand, run
+`./setup-host --endpoint <public-ip>` from a clone of this repo (Ubuntu 24.04), or install
 [PiVPN](https://pivpn.io) on the same host:
 ```bash
 curl -L https://install.pivpn.io | bash
