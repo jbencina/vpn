@@ -458,6 +458,70 @@ test_up_verify_fails() {
   assert_not_contains "$(shim_log)" "vpn-client qr" "shim log"
 }
 
+# ----------------------------------------------------------------- azure-add
+AZ_ADD_ALLOWED='^az (account show|group exists|group show|vm show|network nsg rule create)( |$)'
+# Runs in the test's own directory, where azure-add saves the config file.
+add() { (cd "$TEST_TMP" && AZ_GROUP_EXISTS="${AZ_GROUP_EXISTS-true}" "$ROOT/azure-add" "$@"); }
+expect_add_fails() { # needle args...
+  local needle="$1"; shift
+  local err rc=0
+  err=$(add "$@" 2>&1 >/dev/null) || rc=$?
+  assert_eq 1 "$rc" "exit status of azure-add $*"
+  assert_contains "$err" "$needle" "stderr"
+}
+
+# One command gives a computer its config file, and the server keeps no copy of the key.
+test_add_saves_a_config_file() {
+  add westus3 laptop >/dev/null 2>&1 || must_succeed
+  assert_contains "$(cat "$TEST_TMP/laptop.conf" 2>&1)" "PrivateKey = CLIENTPRIV" "laptop.conf"
+  assert_eq "-rw-------" "$(mode_of "$TEST_TMP/laptop.conf" 2>&1)" "laptop.conf mode"
+  assert_order \
+    "--source-address-prefixes 198.51.100.4/32 --destination-port-ranges 22" \
+    "vpn-client add laptop" \
+    "sudo cat /etc/wireguard/clients/laptop.conf" \
+    "sudo rm -f /etc/wireguard/clients/laptop.conf"
+  assert_eq "" "$(grep '^az ' "$SHIM_LOG" | grep -v -E "$AZ_ADD_ALLOWED")" "az calls outside the allowlist"
+  assert_not_contains "$(shim_log)" "reboot" "shim log"
+}
+# If the config cannot be fetched, no file is written and the key stays where it is.
+test_add_keeps_the_key_when_the_file_is_not_saved() {
+  SSH_CAT_OUT="" expect_add_fails "no longer on the server" westus3 laptop
+  [ -e "$TEST_TMP/laptop.conf" ] && { OK=0; echo "    laptop.conf was written"; }
+  assert_not_contains "$(shim_log)" "sudo rm -f" "shim log"
+}
+# An existing file may hold another device's only key, so it is never overwritten,
+# and nothing is added on the server for a run that could not save its result.
+test_add_never_overwrites_a_file() {
+  echo "other key" > "$TEST_TMP/laptop.conf"
+  expect_add_fails "already exists" westus3 laptop
+  assert_eq "other key" "$(cat "$TEST_TMP/laptop.conf")" "laptop.conf"
+  assert_eq "" "$(shim_log)" "shim log"
+}
+test_add_qr() {
+  local out
+  out=$(add westus3 tablet --qr 2>&1) || must_succeed
+  assert_contains "$(shim_log)" "vpn-client qr tablet" "shim log"
+  assert_not_contains "$(shim_log)" "sudo rm -f" "shim log with no answer"
+  assert_contains "$out" "Key kept" "output with no answer"
+  [ -e "$TEST_TMP/tablet.conf" ] && { OK=0; echo "    tablet.conf was written"; }
+  echo yes | add westus3 tablet --qr >/dev/null 2>&1 || must_succeed
+  assert_order "vpn-client qr tablet" "sudo rm -f /etc/wireguard/clients/tablet.conf"
+}
+test_add_refuses_other_servers() {
+  local n
+  expect_add_fails "usage: azure-add" westus3
+  expect_add_fails "usage: azure-add" westus3 laptop --file
+  expect_add_fails "invalid region" "West US" laptop
+  for n in "${BAD_NAMES[@]}"; do
+    expect_add_fails "invalid client name" westus3 "$n"
+  done
+  assert_eq "" "$(shim_log)" "shim log after bad input"
+  AZ_GROUP_EXISTS=false expect_add_fails "no VPN server in 'westus3'" westus3 laptop
+  AZ_GROUP_TAG="someone-else" expect_add_fails "refusing to touch it" westus3 laptop
+  AZ_PUBLIC_IP="" expect_add_fails "could not find the VPN server" westus3 laptop
+  assert_eq 0 "$(count_lines '^az network|^ssh ')" "firewall changes and ssh calls"
+}
+
 # ---------------------------------------------------------------- azure-down
 AZ_DOWN_ALLOWED='^az (account show|group exists|group show|resource list|vm show|group delete)( |$)'
 down() { "$ROOT/azure-down" "$@"; }
@@ -560,7 +624,7 @@ test_setup_rejects_bad_arguments() {
 # -------------------------------------------------------------------- syntax
 test_syntax() {
   local f out
-  for f in vpn-client setup-host azure-up azure-down update-server; do
+  for f in vpn-client setup-host azure-up azure-add azure-down update-server; do
     [ -e "$ROOT/$f" ] || continue
     out=$(bash -n "$ROOT/$f" 2>&1) || { OK=0; echo "    bash -n $f: $out"; }
     [ -x "$ROOT/$f" ] || { OK=0; echo "    $f is not executable"; }

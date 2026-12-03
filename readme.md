@@ -102,6 +102,8 @@ You need:
 
 ```bash
 ./azure-up westus3      # build the server; ends with a QR code for the WireGuard app
+./azure-add westus3 laptop       # add a computer: saves laptop.conf to import in the app
+./azure-add westus3 tablet --qr  # add another phone or tablet: shows a QR code
 ./azure-down westus3    # delete it, after you type the group name to confirm
 ```
 
@@ -143,28 +145,23 @@ sudo docker exec -it pihole pihole setpassword    # set the admin password
 A client whose key was deleted keeps working, but its QR code and config cannot be shown
 again. If you lose the device's config, remove the client and add it again.
 
-### Adding a laptop
-A computer cannot scan a QR code, so it imports a config file instead. Run this on the
-laptop (the server's address is in the `azure-up` summary; over the VPN it is
-`10.15.20.1`):
+### Adding a device
+A computer cannot scan a QR code, so it imports a file instead. From this repo, on any
+machine logged in to Azure:
 ```bash
-ssh azureuser@<server> "sudo ~/vpn/vpn-client add laptop"
-(umask 077; ssh azureuser@<server> "sudo ~/vpn/vpn-client show laptop" > laptop.conf)
+./azure-add westus3 laptop
 ```
-Then load `laptop.conf`:
+This takes a few seconds and does not rebuild or reboot the server. It saves
+`laptop.conf` in the current directory and deletes the key from the server, so the file
+is the only copy. Load it, then delete it:
 - **macOS and Windows**: in the [WireGuard app](https://www.wireguard.com/install/), choose
   "Import tunnel(s) from file".
 - **Linux**: `sudo install -m 600 laptop.conf /etc/wireguard/vpn.conf`, then
   `sudo wg-quick up vpn`.
 
-Once it connects, delete the file from the laptop (the app keeps its own copy) and the
-key from the server:
-```bash
-rm laptop.conf
-ssh azureuser@<server> "sudo ~/vpn/vpn-client forget laptop"
-```
-Each device needs its own client. Two devices sharing one config knock each other
-offline.
+For another phone or tablet, add `--qr` to get a QR code instead of a file.
+
+Each device needs its own name. Two devices sharing one config knock each other offline.
 
 The VPN carries IPv4 only. IPv6 is blocked so it cannot leak around the VPN.
 

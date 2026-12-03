@@ -13,6 +13,14 @@ case "$*" in
   # Differs on every call, like a reboot, unless the test pins it to model a VM that never restarts.
   *boot_id*) echo "${SSH_BOOT_ID:-boot-$(wc -l < "$SHIM_LOG" | tr -d ' ')}" ;;
 esac
+case "$*" in
+  # Reading a client's config off the server; a test can make the answer empty.
+  *"sudo cat "*) printf '%s\n' "${SSH_CAT_OUT-[Interface]
+PrivateKey = CLIENTPRIV
+
+[Peer]
+PublicKey = SERVERPUB}" ;;
+esac
 [ -z "${SSH_STDERR:-}" ] || echo "$SSH_STDERR" >&2
 if [ -n "${SSH_FAIL_MATCH:-}" ]; then
   case "$*" in *"$SSH_FAIL_MATCH"*) exit 1 ;; esac
