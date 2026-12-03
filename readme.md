@@ -102,8 +102,10 @@ You need:
 
 ```bash
 ./azure-up westus3      # build the server; ends with a QR code for the WireGuard app
-./azure-add westus3 laptop       # add a computer: saves laptop.conf to import in the app
-./azure-add westus3 tablet --qr  # add another phone or tablet: shows a QR code
+./azure-client add westus3 laptop        # add a computer: saves laptop.conf to import in the app
+./azure-client add westus3 tablet --qr   # add another phone or tablet: shows a QR code
+./azure-client list westus3              # list devices
+./azure-client remove westus3 laptop     # revoke a device
 ./azure-down westus3    # delete it, after you type the group name to confirm
 ```
 
@@ -145,13 +147,16 @@ sudo docker exec -it pihole pihole setpassword    # set the admin password
 A client whose key was deleted keeps working, but its QR code and config cannot be shown
 again. If you lose the device's config, remove the client and add it again.
 
-### Adding a device
-A computer cannot scan a QR code, so it imports a file instead. From this repo, on any
-machine logged in to Azure:
+### Managing devices
+`azure-client` adds, lists and removes devices from any machine that has this repo and is
+logged in to Azure. Each command takes a few seconds and does not rebuild or reboot the
+server.
+
+A computer cannot scan a QR code, so it imports a file instead:
 ```bash
-./azure-add westus3 laptop
+./azure-client add westus3 laptop
 ```
-This takes a few seconds and does not rebuild or reboot the server. It saves
+This saves
 `laptop.conf` in the current directory and deletes the key from the server, so the file
 is the only copy. Load it, then delete it:
 - **macOS and Windows**: in the [WireGuard app](https://www.wireguard.com/install/), choose
@@ -162,6 +167,10 @@ is the only copy. Load it, then delete it:
 For another phone or tablet, add `--qr` to get a QR code instead of a file.
 
 Each device needs its own name. Two devices sharing one config knock each other offline.
+
+`./azure-client list westus3` shows every device and its tunnel address.
+`./azure-client remove westus3 laptop` revokes one: it is cut off at once, without a
+confirmation prompt, and needs `add` again to come back.
 
 The VPN carries IPv4 only. IPv6 is blocked so it cannot leak around the VPN.
 

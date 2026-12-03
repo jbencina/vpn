@@ -14,6 +14,9 @@ case "$*" in
   *boot_id*) echo "${SSH_BOOT_ID:-boot-$(wc -l < "$SHIM_LOG" | tr -d ' ')}" ;;
 esac
 case "$*" in
+  *"vpn-client list") printf 'phone 10.15.20.2\nlaptop 10.15.20.3\n' ;;
+esac
+case "$*" in
   # Reading a client's config off the server; a test can make the answer empty.
   *"sudo cat "*) printf '%s\n' "${SSH_CAT_OUT-[Interface]
 PrivateKey = CLIENTPRIV

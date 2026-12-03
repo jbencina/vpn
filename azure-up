@@ -249,9 +249,10 @@ VPN is up in $region.
   SSH:            ssh $ADMIN_USER@$ip   (allowed from $SSH_SOURCE; from elsewhere, connect the VPN and use 10.15.20.1)
   Pi-hole admin:  http://10.15.20.1:8080/admin   (through the tunnel)
   Admin password: ssh -t $ADMIN_USER@$ip "sudo docker exec -it pihole pihole setpassword"   (sets a new one)
-  Add a computer: ./azure-add $region <name>        (saves <name>.conf to import in the WireGuard app)
-  Add a phone:    ./azure-add $region <name> --qr   (shows a QR code)
-  Remove client:  ssh $ADMIN_USER@$ip "sudo ~/vpn/vpn-client remove <name>"
+  Add a computer: ./azure-client add $region <name>        (saves <name>.conf to import in the WireGuard app)
+  Add a phone:    ./azure-client add $region <name> --qr   (shows a QR code)
+  List devices:   ./azure-client list $region
+  Remove device:  ./azure-client remove $region <name>
   Tear down:      ./azure-down $region
 SUMMARY
 }
