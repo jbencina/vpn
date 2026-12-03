@@ -1,9 +1,11 @@
 #!/bin/bash
 # Manage WireGuard clients on the VPN server. Run as root on the server:
 #   sudo ./vpn-client add <name>      create a client and add it to the server
-#   sudo ./vpn-client qr <name>       show the client's config as a QR code
+#   sudo ./vpn-client qr <name>       show the client's config as a QR code (phones)
+#   sudo ./vpn-client show <name>     print the client's config as text, to save as
+#                                     a .conf file and import (laptops, desktops)
 #   sudo ./vpn-client forget <name>   delete the client's key from the server; the
-#                                     client keeps working, but its QR code is gone
+#                                     client keeps working, but its config is gone
 #   sudo ./vpn-client list            list clients and their tunnel addresses
 #   sudo ./vpn-client remove <name>   revoke a client
 set -euo pipefail
@@ -20,7 +22,7 @@ TMP_FILE=""
 trap '[ -z "$TMP_FILE" ] || rm -f "$TMP_FILE"' EXIT
 
 usage() {
-  echo "usage: vpn-client add <name> | qr <name> | forget <name> | list | remove <name>" >&2
+  echo "usage: vpn-client add <name> | qr <name> | show <name> | forget <name> | list | remove <name>" >&2
   exit 1
 }
 
@@ -124,14 +126,24 @@ EOF
   echo "Added client '$name' at $ip"
 }
 
-cmd_qr() {
-  local name="$1"
-  check_name "$name"
+# Stop unless the client exists and its config is still on the server.
+need_client_file() { # name
+  check_name "$1"
   need_conf
-  has_client "$name" || die "no such client '$name'"
-  [ -r "$CLIENTS/$name.conf" ] ||
-    die "the key for '$name' is no longer on the server (vpn-client forget); to get a new QR code, remove the client and add it again"
-  qrencode -t ansiutf8 < "$CLIENTS/$name.conf"
+  has_client "$1" || die "no such client '$1'"
+  [ -r "$CLIENTS/$1.conf" ] ||
+    die "the key for '$1' is no longer on the server (vpn-client forget); to set the device up again, remove the client and add it again"
+}
+
+cmd_qr() {
+  need_client_file "$1"
+  qrencode -t ansiutf8 < "$CLIENTS/$1.conf"
+}
+
+# Only the config goes to stdout, so the output can be saved straight to a file.
+cmd_show() {
+  need_client_file "$1"
+  cat "$CLIENTS/$1.conf"
 }
 
 # The client's file holds its private key, which the server never needs: it is kept
@@ -188,6 +200,7 @@ cmd_remove() {
 case "${1:-}" in
   add)    [ $# -eq 2 ] || usage; cmd_add "$2" ;;
   qr)     [ $# -eq 2 ] || usage; cmd_qr "$2" ;;
+  show)   [ $# -eq 2 ] || usage; cmd_show "$2" ;;
   forget) [ $# -eq 2 ] || usage; cmd_forget "$2" ;;
   remove) [ $# -eq 2 ] || usage; cmd_remove "$2" ;;
   list)   [ $# -eq 1 ] || usage; cmd_list ;;

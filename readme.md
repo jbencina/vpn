@@ -131,16 +131,40 @@ Good to know:
 With the VPN connected, the admin page is at `http://10.15.20.1:8080/admin` and SSH is
 `ssh azureuser@10.15.20.1`.
 ```bash
-sudo ~/vpn/vpn-client add laptop                  # add a client
-sudo ~/vpn/vpn-client qr laptop                   # show its QR code
-sudo ~/vpn/vpn-client forget laptop               # after scanning: delete its key from the server
+sudo ~/vpn/vpn-client add tablet                  # add a client
+sudo ~/vpn/vpn-client qr tablet                   # show its QR code (phones and tablets)
+sudo ~/vpn/vpn-client show tablet                 # print its config as text (computers)
+sudo ~/vpn/vpn-client forget tablet               # once it connects: delete its key from the server
 sudo ~/vpn/vpn-client list                        # list clients
-sudo ~/vpn/vpn-client remove laptop               # revoke a client
+sudo ~/vpn/vpn-client remove tablet               # revoke a client
 sudo docker exec -it pihole pihole setpassword    # set the admin password
 ~/vpn/update-server                               # update PiHole and dnscrypt-proxy now
 ```
-A client whose key was deleted keeps working, but its QR code cannot be shown again. If
-you lose the phone's config, remove the client and add it again.
+A client whose key was deleted keeps working, but its QR code and config cannot be shown
+again. If you lose the device's config, remove the client and add it again.
+
+### Adding a laptop
+A computer cannot scan a QR code, so it imports a config file instead. Run this on the
+laptop (the server's address is in the `azure-up` summary; over the VPN it is
+`10.15.20.1`):
+```bash
+ssh azureuser@<server> "sudo ~/vpn/vpn-client add laptop"
+(umask 077; ssh azureuser@<server> "sudo ~/vpn/vpn-client show laptop" > laptop.conf)
+```
+Then load `laptop.conf`:
+- **macOS and Windows**: in the [WireGuard app](https://www.wireguard.com/install/), choose
+  "Import tunnel(s) from file".
+- **Linux**: `sudo install -m 600 laptop.conf /etc/wireguard/vpn.conf`, then
+  `sudo wg-quick up vpn`.
+
+Once it connects, delete the file from the laptop (the app keeps its own copy) and the
+key from the server:
+```bash
+rm laptop.conf
+ssh azureuser@<server> "sudo ~/vpn/vpn-client forget laptop"
+```
+Each device needs its own client. Two devices sharing one config knock each other
+offline.
 
 The VPN carries IPv4 only. IPv6 is blocked so it cannot leak around the VPN.
 

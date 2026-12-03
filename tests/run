@@ -126,6 +126,18 @@ test_qr_unknown() {
   assert_eq 1 "$rc" "exit status"
   assert_contains "$err" "no such client" "stderr"
 }
+# A computer imports a file instead of scanning, so show must print the config and
+# nothing else, and print nothing at all when it fails.
+test_show() {
+  wg_fixture
+  vc add laptop >/dev/null
+  assert_eq "$(cat "$WG_DIR/clients/laptop.conf")" "$(vc show laptop 2>/dev/null)" "show output"
+  assert_eq "" "$(vc show nobody 2>/dev/null)" "stdout for an unknown client"
+  assert_fails "show for an unknown client" vc show nobody
+  vc forget laptop >/dev/null
+  assert_eq "" "$(vc show laptop 2>/dev/null)" "stdout after forget"
+  assert_contains "$(vc show laptop 2>&1)" "no longer on the server" "stderr after forget"
+}
 # The server keeps a client's private key only to show the QR code; forget deletes it
 # without disconnecting the client or freeing its name.
 test_forget() {
