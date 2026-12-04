@@ -126,6 +126,18 @@ test_qr_unknown() {
   assert_eq 1 "$rc" "exit status"
   assert_contains "$err" "no such client" "stderr"
 }
+# A computer imports a file instead of scanning, so show must print the config and
+# nothing else, and print nothing at all when it fails.
+test_show() {
+  wg_fixture
+  vc add laptop >/dev/null
+  assert_eq "$(cat "$WG_DIR/clients/laptop.conf")" "$(vc show laptop 2>/dev/null)" "show output"
+  assert_eq "" "$(vc show nobody 2>/dev/null)" "stdout for an unknown client"
+  assert_fails "show for an unknown client" vc show nobody
+  vc forget laptop >/dev/null
+  assert_eq "" "$(vc show laptop 2>/dev/null)" "stdout after forget"
+  assert_contains "$(vc show laptop 2>&1)" "no longer on the server" "stderr after forget"
+}
 # The server keeps a client's private key only to show the QR code; forget deletes it
 # without disconnecting the client or freeing its name.
 test_forget() {
@@ -446,6 +458,94 @@ test_up_verify_fails() {
   assert_not_contains "$(shim_log)" "vpn-client qr" "shim log"
 }
 
+# -------------------------------------------------------------- azure-client
+AZ_CLIENT_ALLOWED='^az (account show|group exists|group show|vm show|network nsg rule create)( |$)'
+# Runs in the test's own directory, where `add` saves the config file.
+azc() { (cd "$TEST_TMP" && AZ_GROUP_EXISTS="${AZ_GROUP_EXISTS-true}" "$ROOT/azure-client" "$@"); }
+expect_azc_fails() { # needle args...
+  local needle="$1"; shift
+  local err rc=0
+  err=$(azc "$@" 2>&1 >/dev/null) || rc=$?
+  assert_eq 1 "$rc" "exit status of azure-client $*"
+  assert_contains "$err" "$needle" "stderr"
+}
+
+# One command gives a computer its config file, and the server keeps no copy of the key.
+test_client_add_saves_a_config_file() {
+  azc add westus3 laptop >/dev/null 2>&1 || must_succeed
+  assert_contains "$(cat "$TEST_TMP/laptop.conf" 2>&1)" "PrivateKey = CLIENTPRIV" "laptop.conf"
+  assert_eq "-rw-------" "$(mode_of "$TEST_TMP/laptop.conf" 2>&1)" "laptop.conf mode"
+  assert_order \
+    "--source-address-prefixes 198.51.100.4/32 --destination-port-ranges 22" \
+    "vpn-client add laptop" \
+    "sudo cat /etc/wireguard/clients/laptop.conf" \
+    "sudo rm -f /etc/wireguard/clients/laptop.conf"
+  assert_eq "" "$(grep '^az ' "$SHIM_LOG" | grep -v -E "$AZ_CLIENT_ALLOWED")" "az calls outside the allowlist"
+  assert_not_contains "$(shim_log)" "reboot" "shim log"
+}
+# If the config cannot be fetched, no file is written and the key stays where it is.
+test_client_add_keeps_the_key_when_the_file_is_not_saved() {
+  SSH_CAT_OUT="" expect_azc_fails "no longer on the server" add westus3 laptop
+  [ -e "$TEST_TMP/laptop.conf" ] && { OK=0; echo "    laptop.conf was written"; }
+  assert_not_contains "$(shim_log)" "sudo rm -f" "shim log"
+}
+# An existing file may hold another device's only key, so it is never overwritten,
+# and nothing is added on the server for a run that could not save its result.
+test_client_add_never_overwrites_a_file() {
+  echo "other key" > "$TEST_TMP/laptop.conf"
+  expect_azc_fails "already exists" add westus3 laptop
+  assert_eq "other key" "$(cat "$TEST_TMP/laptop.conf")" "laptop.conf"
+  assert_eq "" "$(shim_log)" "shim log"
+}
+test_client_add_qr() {
+  local out
+  out=$(azc add westus3 tablet --qr 2>&1) || must_succeed
+  assert_contains "$(shim_log)" "vpn-client qr tablet" "shim log"
+  assert_not_contains "$(shim_log)" "sudo rm -f" "shim log with no answer"
+  assert_contains "$out" "Key kept" "output with no answer"
+  [ -e "$TEST_TMP/tablet.conf" ] && { OK=0; echo "    tablet.conf was written"; }
+  echo yes | azc add westus3 tablet --qr >/dev/null 2>&1 || must_succeed
+  assert_order "vpn-client qr tablet" "sudo rm -f /etc/wireguard/clients/tablet.conf"
+}
+test_client_refuses_other_servers() {
+  local n
+  expect_azc_fails "usage: azure-client"
+  expect_azc_fails "usage: azure-client" add westus3
+  expect_azc_fails "usage: azure-client" add westus3 laptop --file
+  expect_azc_fails "usage: azure-client" remove westus3
+  expect_azc_fails "usage: azure-client" list westus3 laptop
+  expect_azc_fails "usage: azure-client" rename westus3 laptop
+  expect_azc_fails "invalid region" add "West US" laptop
+  for n in "${BAD_NAMES[@]}"; do
+    expect_azc_fails "invalid client name" add westus3 "$n"
+    expect_azc_fails "invalid client name" remove westus3 "$n"
+  done
+  assert_eq "" "$(shim_log)" "shim log after bad input"
+  local cmd
+  for cmd in "add westus3 laptop" "remove westus3 laptop" "list westus3"; do
+    # shellcheck disable=SC2086
+    AZ_GROUP_EXISTS=false expect_azc_fails "no VPN server in 'westus3'" $cmd
+    # shellcheck disable=SC2086
+    AZ_GROUP_TAG="someone-else" expect_azc_fails "refusing to touch it" $cmd
+    # shellcheck disable=SC2086
+    AZ_PUBLIC_IP="" expect_azc_fails "could not find the VPN server" $cmd
+  done
+  assert_eq 0 "$(count_lines '^az network|^ssh ')" "firewall changes and ssh calls"
+}
+# stdout is the list and nothing else, so it can be piped.
+test_client_list() {
+  assert_eq "$(printf 'phone 10.15.20.2\nlaptop 10.15.20.3')" "$(azc list westus3 2>/dev/null)" "list output"
+  assert_eq "" "$(grep '^az ' "$SHIM_LOG" | grep -v -E "$AZ_CLIENT_ALLOWED")" "az calls outside the allowlist"
+}
+test_client_remove() {
+  azc remove westus3 laptop >/dev/null 2>&1 || must_succeed
+  assert_order "--source-address-prefixes 198.51.100.4/32 --destination-port-ranges 22" "vpn-client remove laptop"
+  assert_eq 1 "$(count_lines 'vpn-client remove')" "remove calls"
+  assert_eq "" "$(grep '^az ' "$SHIM_LOG" | grep -v -E "$AZ_CLIENT_ALLOWED")" "az calls outside the allowlist"
+  # The server refusing (an unknown name, say) must not look like success.
+  SSH_FAIL_MATCH="vpn-client remove" expect_azc_fails "could not remove 'nobody'" remove westus3 nobody
+}
+
 # ---------------------------------------------------------------- azure-down
 AZ_DOWN_ALLOWED='^az (account show|group exists|group show|resource list|vm show|group delete)( |$)'
 down() { "$ROOT/azure-down" "$@"; }
@@ -548,7 +648,7 @@ test_setup_rejects_bad_arguments() {
 # -------------------------------------------------------------------- syntax
 test_syntax() {
   local f out
-  for f in vpn-client setup-host azure-up azure-down update-server; do
+  for f in vpn-client setup-host azure-up azure-client azure-down update-server; do
     [ -e "$ROOT/$f" ] || continue
     out=$(bash -n "$ROOT/$f" 2>&1) || { OK=0; echo "    bash -n $f: $out"; }
     [ -x "$ROOT/$f" ] || { OK=0; echo "    $f is not executable"; }
@@ -567,7 +667,9 @@ for t in $(declare -F | awk '{print $3}' | grep '^test_'); do
     export WG_DIR="$TMP/wg" SHIM_LOG="$TMP/shim.log" TEST_TMP="$TMP"
     : > "$SHIM_LOG"
     # No test waits for typed input; one that needs an answer pipes it in.
-    "$t" < /dev/null
+    "$t" < /dev/null 2> "$TMP/test-stderr"
+    # A misspelt helper would otherwise be skipped silently and the test would pass.
+    if grep 'command not found' "$TMP/test-stderr"; then OK=0; fi
     [ "$OK" = 1 ]
   ) && rc=0 || rc=1
   rm -rf "$TMP"
